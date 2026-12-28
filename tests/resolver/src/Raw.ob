@@ -1,0 +1,226 @@
+MODULE Raw;
+(* The scripted name server's side: plain bytes on loopback, exactly as told, with nothing of the library. *)
+IMPORT Bytes, E := Host.Events, IO, IP := Net.IP, Managed := Bytes.Managed, N := Net.Status, TCP := Net.TCP,
+       Text, UDP := Net.UDP;
+
+CONST Limit = 10000;   (* no step of a script waits longer *)
+      Most = 65537;    (* bytes in the longest message, with its length before it *)
+
+TYPE Server* = RECORD
+       udp: UDP.Socket; tcp: TCP.Listener; stream: TCP.Stream;
+       port*: INTEGER;
+       peer: IP.Endpoint;       (* who sent the last query *)
+       query*: BYTES            (* the last query *)
+     END;
+
+VAR events: E.Handle; home: STRING;
+
+PROCEDURE Pause*(millis: INTEGER);
+VAR key, flags: INTEGER;
+BEGIN ASSERT(N.FromHost(E.Wait(events, millis, key, flags)) = IO.WouldBlock)
+END Pause;
+
+PROCEDURE Await(VAR s: TCP.Stream; interest: INTEGER);
+VAR key, flags: INTEGER;
+BEGIN
+  ASSERT(TCP.Watch(events, s, interest, 1) = IO.Ok);
+  ASSERT(N.FromHost(E.Wait(events, Limit, key, flags)) = IO.Ok); ASSERT(TCP.Unwatch(events, s) = IO.Ok)
+END Await;
+
+PROCEDURE Hex*(text: STRING): BYTES;
+VAR data: ARRAY Most OF BYTE; result: BYTES; i, n: INTEGER;
+
+  PROCEDURE Digit(c: CHAR): INTEGER;
+  VAR n: INTEGER;
+  BEGIN IF c >= "a" THEN n := ORD(c) - 87 ELSE n := ORD(c) - 48 END
+  RETURN n
+  END Digit;
+
+BEGIN
+  i := 0; n := 0;
+  WHILE i < LEN(text) DO
+    IF text[i] = " " THEN INC(i)
+    ELSE data[n] := Digit(text[i]) * 16 + Digit(text[i + 1]); INC(n); INC(i, 2)
+    END
+  END;
+  ASSERT(Managed.Freeze(data, n, result) = Managed.Ok)
+RETURN result
+END Hex;
+
+PROCEDURE Part*(data: BYTES; start, count: INTEGER): BYTES;
+VAR buffer: ARRAY Most OF BYTE; part: Bytes.Range; result: BYTES;
+BEGIN
+  part.start := start; part.count := count; ASSERT(Managed.CopyFrom(data, part, buffer, 0));
+  ASSERT(Managed.Freeze(buffer, count, result) = Managed.Ok)
+RETURN result
+END Part;
+
+PROCEDURE Word*(n: INTEGER): BYTES;
+VAR two: ARRAY 2 OF BYTE;
+BEGIN two[0] := n DIV 256; two[1] := n MOD 256
+RETURN BYTES(two)
+END Word;
+
+(* All servers after this one live at address, such as "[::1]". *)
+PROCEDURE SetHome*(address: STRING);
+BEGIN home := address
+END SetHome;
+
+(* UDP and TCP on the same port, as DNS has it. *)
+PROCEDURE Open*(VAR s: Server);
+VAR here: IP.Endpoint; tries, code: INTEGER;
+BEGIN
+  tries := 0;
+  REPEAT
+    INC(tries); ASSERT(tries < 50);
+    ASSERT(IP.ParseEndpoint(home + ":0", here)); ASSERT(UDP.Bind(s.udp, here) = IO.Ok);
+    ASSERT(UDP.Port(s.udp, s.port) = IO.Ok);
+    ASSERT(IP.ParseEndpoint(home + ":" + Text.FromInt(s.port), here)); code := TCP.Listen(s.tcp, here, 8);
+    IF code # IO.Ok THEN ASSERT(UDP.Close(s.udp) = IO.Ok) END
+  UNTIL code = IO.Ok
+END Open;
+
+PROCEDURE Take(VAR s: Server): BOOLEAN;
+VAR data: ARRAY 600 OF BYTE; n, code: INTEGER;
+BEGIN
+  code := UDP.ReceiveFrom(s.udp, data, 0, LEN(data), s.peer, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+  IF code = IO.Ok THEN ASSERT(Managed.Freeze(data, n, s.query) = Managed.Ok) END
+RETURN code = IO.Ok
+END Take;
+
+(* The next query must ask for this type of this name, given in hex as it travels, and in nothing differ
+   from the one in RFC 1035's form with recursion desired. *)
+PROCEDURE Expect*(VAR s: Server; name: STRING; type: INTEGER);
+VAR waits: INTEGER;
+BEGIN
+  waits := 0;
+  WHILE ~Take(s) DO Pause(1); INC(waits); ASSERT(waits < Limit) END;
+  ASSERT(Part(s.query, 2, LEN(s.query) - 2) = Hex("0100 0001 0000 0000 0000" + name) + Word(type) + Word(1))
+END Expect;
+
+(* Whether one more query comes within so many milliseconds. *)
+PROCEDURE More*(VAR s: Server; millis: INTEGER): BOOLEAN;
+VAR waits: INTEGER; got: BOOLEAN;
+BEGIN
+  waits := 0; got := Take(s);
+  WHILE ~got & (waits < millis) DO Pause(1); INC(waits); got := Take(s) END
+RETURN got
+END More;
+
+PROCEDURE Id*(s: Server): INTEGER;
+RETURN s.query[0] * 256 + s.query[1]
+END Id;
+
+PROCEDURE PeerPort*(s: Server): INTEGER;
+RETURN IP.Port(s.peer)
+END PeerPort;
+
+(* A response to query with these flags, counts of answers and authorities, and records. *)
+PROCEDURE Response*(query: BYTES; flags, answers, authorities: INTEGER; records: BYTES): BYTES;
+RETURN Part(query, 0, 2) + Word(flags) + Word(1) + Word(answers) + Word(authorities) + Word(0)
+       + Part(query, 12, LEN(query) - 12) + records
+END Response;
+
+(* Send a datagram to whoever sent the last query to s. from may be another server than s. *)
+PROCEDURE Send*(VAR from: Server; s: Server; data: BYTES);
+VAR buffer: ARRAY Most OF BYTE;
+BEGIN
+  buffer := data; ASSERT(UDP.SendTo(from.udp, s.peer, buffer, 0, LEN(data)) = IO.Ok)
+END Send;
+
+PROCEDURE Answer*(VAR s: Server; count: INTEGER; records: STRING);
+BEGIN Send(s, s, Response(s.query, 8180H, count, 0, Hex(records)))
+END Answer;
+
+(* No error, no answer and an SOA record: the name has no record of this type. *)
+PROCEDURE Nothing*(VAR s: Server);
+BEGIN Send(s, s, Response(s.query, 8180H, 0, 1, Hex("00 0006 0001 00000000 0016 0000 0000000000000000000000000000000000000000")))
+END Nothing;
+
+(* An empty answer with this response code. *)
+PROCEDURE Fail*(VAR s: Server; code: INTEGER);
+VAR none: BYTES;
+BEGIN Send(s, s, Response(s.query, 8180H + code, 0, 0, none))
+END Fail;
+
+(* Answer that the answer is too long for UDP, take the TCP connection, and read the same query from it. *)
+PROCEDURE Shorten*(VAR s: Server);
+VAR none: BYTES;
+BEGIN Send(s, s, Response(s.query, 8380H, 0, 0, none))
+END Shorten;
+
+PROCEDURE Accept*(VAR s: Server);
+VAR one: ARRAY 1 OF BYTE; want: BYTES; code, waits, at, n: INTEGER;
+BEGIN
+  waits := 0; code := TCP.Accept(s.tcp, s.stream);
+  WHILE code = IO.WouldBlock DO Pause(1); INC(waits); ASSERT(waits < Limit); code := TCP.Accept(s.tcp, s.stream) END;
+  ASSERT(code = IO.Ok); ASSERT(TCP.SetNoDelay(s.stream, TRUE) = IO.Ok);
+  want := Word(LEN(s.query)) + s.query; at := 0;
+  WHILE at < LEN(want) DO
+    code := TCP.ReadSome(s.stream, one, 0, 1, n);
+    IF code = IO.WouldBlock THEN Await(s.stream, TCP.Readable)
+    ELSE ASSERT(code = IO.Ok); ASSERT(one[0] = want[at]); INC(at)
+    END
+  END
+END Accept;
+
+(* Write in pieces of chunk bytes, with a rest after each of the first eight. FALSE if the peer has gone. *)
+PROCEDURE Write*(VAR s: Server; data: BYTES; chunk, rest: INTEGER): BOOLEAN;
+VAR buffer: ARRAY Most OF BYTE; at, count, code, n, writes: INTEGER; ok: BOOLEAN;
+BEGIN
+  buffer := data; at := 0; writes := 0; ok := TRUE;
+  WHILE ok & (at < LEN(data)) DO
+    count := LEN(data) - at;
+    IF count > chunk THEN count := chunk END;
+    code := TCP.WriteSome(s.stream, buffer, at, count, n);
+    IF code = IO.WouldBlock THEN Await(s.stream, TCP.Writable)
+    ELSIF code = IO.Ok THEN INC(at, n); INC(writes); IF writes <= 8 THEN Pause(rest) END
+    ELSE ok := FALSE
+    END
+  END
+RETURN ok
+END Write;
+
+(* Wait until the peer has closed the connection, without a word. *)
+PROCEDURE Left*(VAR s: Server);
+VAR one: ARRAY 1 OF BYTE; code, n: INTEGER;
+BEGIN
+  code := TCP.ReadSome(s.stream, one, 0, 1, n);
+  WHILE code = IO.WouldBlock DO Await(s.stream, TCP.Readable); code := TCP.ReadSome(s.stream, one, 0, 1, n) END;
+  ASSERT(code = IO.End)
+END Left;
+
+PROCEDURE Hang*(VAR s: Server);
+BEGIN ASSERT(TCP.Close(s.stream) = IO.Ok)
+END Hang;
+
+(* Tell the test the ports of the servers, two bytes each. *)
+PROCEDURE Report*(control: STRING; ports: BYTES);
+VAR s: Server; there: IP.Endpoint; code: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + control, there)); code := TCP.Connect(s.stream, there);
+  WHILE code = IO.WouldBlock DO Await(s.stream, TCP.Writable); code := TCP.Finish(s.stream) END;
+  ASSERT(code = IO.Ok); ASSERT(Write(s, ports, LEN(ports), 0)); Hang(s)
+END Report;
+
+(* The test's side of Report. *)
+PROCEDURE Learn*(VAR listener: TCP.Listener): BYTES;
+VAR stream: TCP.Stream; data: ARRAY 16 OF BYTE; result: BYTES; code, n, at, waits: INTEGER;
+BEGIN
+  waits := 0; code := TCP.Accept(listener, stream);
+  WHILE code = IO.WouldBlock DO Pause(1); INC(waits); ASSERT(waits < Limit); code := TCP.Accept(listener, stream) END;
+  ASSERT(code = IO.Ok); at := 0;
+  REPEAT
+    code := TCP.ReadSome(stream, data, at, LEN(data) - at, n); INC(at, n);
+    IF code = IO.WouldBlock THEN Await(stream, TCP.Readable) END
+  UNTIL (code # IO.Ok) & (code # IO.WouldBlock);
+  ASSERT(code = IO.End); ASSERT(TCP.Close(stream) = IO.Ok); ASSERT(Managed.Freeze(data, at, result) = Managed.Ok)
+RETURN result
+END Learn;
+
+PROCEDURE Finish;
+BEGIN ASSERT(N.FromHost(E.Close(events)) = IO.Ok)
+END Finish;
+
+BEGIN ASSERT(N.FromHost(E.Create(events)) = IO.Ok); home := "127.0.0.1"; DEFER Finish
+END Raw.

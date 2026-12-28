@@ -1,0 +1,244 @@
+MODULE DNS.Internal.Exchange;
+(* Internal: may change in any version. One question to one server, over UDP and, if the answer is cut short, over TCP. Nothing in
+   here waits except Sleep, so that several questions can be on their way at the same time:
+
+     Start each call; REPEAT Step each; IF nobody got anywhere THEN Arrange each; Sleep END UNTIL ~Busy *)
+IMPORT E := Host.Events, IO, IP := Net.IP, M := DNS.Message, N := Net.Status, R := Crypto.Random,
+       S := DNS.Internal.Status, TCP := Net.TCP, Time, UDP := Net.UDP;
+
+CONST MaxPause = 10;   (* LIMITS.md#pause-between-looks *)
+      (* What a call is at. *)
+      Idle = 0; Sending = 1; Listening = 2; Connecting = 3; Writing = 4; Length = 5; Body = 6;
+
+TYPE (* One question on its way to one server, with a socket and an id of its own. *)
+     Call* = RECORD
+       question*: M.Question;                         (* with the id of the last call *)
+       status*: INTEGER;                              (* how it ended: Ok, TimedOut, Unreachable, Corrupt, NoRandom or Failed *)
+       wire*: ARRAY M.MaxMessage OF BYTE; used*: INTEGER;   (* the answer *)
+       phase: INTEGER; server: IP.Endpoint; millis: INTEGER; due, limit: Time.Instant;
+       socket: UDP.Socket; looks: INTEGER;
+       stream: TCP.Stream; interest, watched: INTEGER;      (* what the stream waits for, and what the events know *)
+       out: ARRAY 2 + M.MaxQuery OF BYTE; size: INTEGER;    (* the query *)
+       at, count: INTEGER                                   (* moved, and to be moved, in this phase over TCP *)
+     END;
+
+     Events* = RECORD handle: E.Handle END;
+
+     Moment* = Time.Instant;
+
+(* ---- Time ---- *)
+
+PROCEDURE InTime*(millis: INTEGER): BOOLEAN;
+RETURN (millis >= 0) & (millis <= Time.MaxWaitMillis)
+END InTime;
+
+PROCEDURE SetDue*(millis: INTEGER; VAR due: Time.Instant);
+VAR clock: Time.Clock; now: Time.Instant; span: Time.Duration;
+BEGIN
+  Time.Now(clock, now);
+  ASSERT(Time.Milliseconds(millis, span)); ASSERT(Time.Deadline(now, span, due))
+END SetDue;
+
+(* As long as millis, but never past limit. *)
+PROCEDURE SetTry(millis: INTEGER; limit: Time.Instant; VAR due: Time.Instant);
+BEGIN
+  SetDue(millis, due);
+  IF Time.Expired(due, limit) THEN due := limit END
+END SetTry;
+
+PROCEDURE Passed*(due: Time.Instant): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN Time.Expired(now, due)
+END Passed;
+
+(* Milliseconds until due, 0 if it has passed. *)
+PROCEDURE Left*(due: Time.Instant): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; left: Time.Duration; millis: INTEGER;
+BEGIN
+  Time.Now(clock, now); millis := 0;
+  IF ~Time.Expired(now, due) THEN Time.Remaining(now, due, left); millis := Time.WaitMillis(left) END
+RETURN millis
+END Left;
+
+(* ---- Waiting ---- *)
+
+PROCEDURE Open*(VAR events: Events): BOOLEAN;
+RETURN N.FromHost(E.Create(events.handle)) = IO.Ok
+END Open;
+
+PROCEDURE Close*(VAR events: Events);
+VAR closed: INTEGER;
+BEGIN closed := E.Close(events.handle)
+END Close;
+
+(* Wait for what the calls have arranged, but at most for millis. A wakeup may be spurious. FALSE: the
+   system does not let us wait. *)
+PROCEDURE Sleep*(VAR events: Events; millis: INTEGER): BOOLEAN;
+VAR code, key, flags: INTEGER;
+BEGIN code := N.FromHost(E.Wait(events.handle, millis, key, flags))
+RETURN (code = IO.Ok) OR (code = IO.WouldBlock)
+END Sleep;
+
+(* Wait for a connection that has begun, and say what became of it. IO.WouldBlock: it took too long. *)
+PROCEDURE Finish*(VAR events: Events; VAR stream: TCP.Stream; millis: INTEGER): INTEGER;
+VAR due: Time.Instant; code, ignored: INTEGER;
+BEGIN
+  SetDue(millis, due); code := TCP.Watch(events.handle, stream, TCP.Writable, 1);
+  IF code = IO.Ok THEN
+    REPEAT
+      IF Sleep(events, Left(due)) THEN code := TCP.Finish(stream) ELSE code := IO.Failed END
+    UNTIL (code # IO.WouldBlock) OR Passed(due);
+    ignored := TCP.Unwatch(events.handle, stream)
+  END
+RETURN code
+END Finish;
+
+(* ---- One call ---- *)
+
+PROCEDURE Busy*(c: Call): BOOLEAN;
+RETURN c.phase # Idle
+END Busy;
+
+(* End the call. Nothing of it stays open. *)
+PROCEDURE Stop*(VAR c: Call; VAR events: Events; status: INTEGER);
+VAR closed: INTEGER;
+BEGIN
+  IF (c.phase = Sending) OR (c.phase = Listening) THEN closed := UDP.Close(c.socket)
+  ELSIF c.phase # Idle THEN
+    IF c.watched # 0 THEN closed := TCP.Unwatch(events.handle, c.stream); c.watched := 0 END;
+    closed := TCP.Close(c.stream)
+  END;
+  c.phase := Idle; c.status := status
+END Stop;
+
+(* Put c.question to server, with a new id and from a new socket on a port that the system picks. No attempt
+   lasts longer than millis over UDP and as long again over TCP, or goes on past limit. *)
+PROCEDURE Start*(VAR c: Call; server: IP.Endpoint; millis: INTEGER; limit: Time.Instant);
+VAR none: IP.Octets; address: IP.Address; local: IP.Endpoint;
+BEGIN
+  c.phase := Idle; c.used := 0;
+  IF R.Below(65536, c.question.id) # R.Ok THEN c.question.id := 0; c.status := S.NoRandom
+  ELSE
+    ASSERT(M.BuildQuery(c.question, c.out, c.size) = M.Ok);
+    c.server := server; c.millis := millis; c.limit := limit; c.looks := 0; SetTry(millis, limit, c.due);
+    IP.EndpointAddress(server, address);
+    ASSERT(IP.FromOctets(IP.Family(address), none, address)); ASSERT(IP.MakeEndpoint(address, 0, local));
+    IF UDP.Bind(c.socket, local) = IO.Ok THEN c.phase := Sending ELSE c.status := S.Failed END
+  END
+END Start;
+
+PROCEDURE Same(a, b: IP.Endpoint): BOOLEAN;
+VAR x, y: IP.Address;
+BEGIN IP.EndpointAddress(a, x); IP.EndpointAddress(b, y)
+RETURN IP.Equal(x, y) & (IP.Port(a) = IP.Port(b))
+END Same;
+
+(* One datagram, if there is one. *)
+PROCEDURE Listen(VAR c: Call; VAR events: Events): BOOLEAN;
+VAR peer: IP.Endpoint; reader: M.Reader; code, n: INTEGER;
+BEGIN
+  code := UDP.ReceiveFrom(c.socket, c.wire, 0, LEN(c.wire), peer, n);
+  IF code = IO.WouldBlock THEN INC(c.looks)
+  ELSIF (code # IO.Ok) & (code # IO.Truncated) THEN Stop(c, events, S.Unreachable)
+  ELSIF Same(peer, c.server) THEN
+    code := M.Open(reader, c.wire, n, c.question);
+    IF code = M.Mismatch THEN (* Somebody else's, or a forgery. *)
+    ELSE c.used := n; Stop(c, events, code)
+    END;
+    code := IO.Ok
+  END
+RETURN code # IO.WouldBlock
+END Listen;
+
+(* RFC 1035, section 4.2.2: over TCP two bytes of length go before each message. *)
+PROCEDURE Dial(VAR c: Call; VAR events: Events);
+VAR code, i: INTEGER;
+BEGIN
+  FOR i := c.size - 1 TO 0 BY -1 DO c.out[2 + i] := c.out[i] END;
+  c.out[0] := c.size DIV 256; c.out[1] := c.size MOD 256;
+  c.used := 0; c.at := 0; c.count := 2 + c.size; c.watched := 0; SetTry(c.millis, c.limit, c.due);   (* LIMITS.md#fixed-by-the-standard *)
+  c.phase := Connecting; c.interest := TCP.Writable; code := TCP.Connect(c.stream, c.server);
+  IF code = IO.Ok THEN c.phase := Writing
+  ELSIF code # IO.WouldBlock THEN Stop(c, events, S.Unreachable)
+  END
+END Dial;
+
+(* All the bytes of this phase have arrived. *)
+PROCEDURE Judge(VAR c: Call; VAR events: Events);
+VAR reader: M.Reader; code: INTEGER;
+BEGIN
+  IF c.phase = Length THEN c.phase := Body; c.count := c.wire[0] * 256 + c.wire[1]
+  ELSE
+    code := M.Open(reader, c.wire, c.count, c.question); c.phase := Length;
+    IF code = M.Truncated THEN code := S.Corrupt END;   (* here there is no reason to cut it *)
+    IF code # M.Mismatch THEN c.used := c.count; Stop(c, events, code) END;
+    c.count := 2   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  c.at := 0
+END Judge;
+
+(* Move some bytes one way or the other. *)
+PROCEDURE Move(VAR c: Call; VAR events: Events): BOOLEAN;
+VAR code, n: INTEGER;
+BEGIN
+  n := 0;
+  IF c.phase = Connecting THEN
+    code := TCP.Finish(c.stream);
+    IF code = IO.Ok THEN c.phase := Writing END
+  ELSIF c.phase = Writing THEN
+    code := TCP.WriteSome(c.stream, c.out, c.at, c.count - c.at, n); INC(c.at, n);
+    IF (code = IO.Ok) & (c.at = c.count) THEN
+      c.phase := Length; c.interest := TCP.Readable; c.at := 0; c.count := 2   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  ELSE
+    code := IO.Ok;
+    IF c.at < c.count THEN code := TCP.ReadSome(c.stream, c.wire, c.at, c.count - c.at, n); INC(c.at, n) END;
+    IF (code = IO.Ok) & (c.at = c.count) THEN Judge(c, events)
+    ELSIF code = IO.End THEN Stop(c, events, S.Corrupt)
+    END
+  END;
+  IF (code # IO.Ok) & (code # IO.WouldBlock) & Busy(c) THEN Stop(c, events, S.Unreachable) END
+RETURN code # IO.WouldBlock
+END Move;
+
+(* Do one thing for a busy call, without waiting. TRUE: it got somewhere, so it may go on at once. *)
+PROCEDURE Step*(VAR c: Call; VAR events: Events): BOOLEAN;
+VAR code: INTEGER; moved: BOOLEAN;
+BEGIN
+  IF c.phase = Sending THEN
+    code := UDP.SendTo(c.socket, c.server, c.out, 0, c.size); moved := code # IO.WouldBlock;
+    IF code = IO.Ok THEN c.phase := Listening
+    ELSIF moved THEN Stop(c, events, S.Unreachable)
+    END
+  ELSIF c.phase = Listening THEN
+    moved := Listen(c, events);
+    IF ~Busy(c) & (c.status = M.Truncated) THEN Dial(c, events) END
+  ELSE moved := Move(c, events)
+  END;
+  (* Also after progress: datagrams or bytes without end must not keep us here. *)
+  IF Busy(c) & Passed(c.due) THEN Stop(c, events, S.TimedOut) END
+RETURN moved
+END Step;
+
+(* Before a Sleep: let the events wake us for this call, and lower millis to the longest it can wait.
+   Net.UDP cannot wait for a datagram, so look for one again and again, with short and growing pauses. *)
+PROCEDURE Arrange*(VAR c: Call; VAR events: Events; VAR millis: INTEGER);
+VAR code, most: INTEGER;
+BEGIN
+  IF Busy(c) THEN
+    most := Left(c.due);
+    IF c.phase = Sending THEN most := 1
+    ELSIF c.phase = Listening THEN
+      IF most > MaxPause THEN most := MaxPause END;
+      IF most > 1 + c.looks DIV 8 THEN most := 1 + c.looks DIV 8 END
+    ELSIF c.watched # c.interest THEN
+      IF c.watched = 0 THEN code := TCP.Watch(events.handle, c.stream, c.interest, 1)
+      ELSE code := TCP.Modify(events.handle, c.stream, c.interest, 1)
+      END;
+      IF code = IO.Ok THEN c.watched := c.interest ELSE Stop(c, events, S.Failed); most := 0 END
+    END;
+    IF most < millis THEN millis := most END
+  END
+END Arrange;
+END DNS.Internal.Exchange.

@@ -1,0 +1,18 @@
+MODULE Net.TCP;
+(* FOR TESTS ONLY, as TCP.ob. The events of the system have no part in this. *)
+IMPORT E := Host.Events;
+
+CONST Readable* = 1; Writable* = 2; Both* = 3;
+
+PROCEDURE Watch*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+BEGIN RETURN Look(stream, TRUE)
+END Watch;
+
+PROCEDURE Modify*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+BEGIN RETURN 0
+END Modify;
+
+PROCEDURE Unwatch*(VAR events: E.Handle; VAR stream: Stream): INTEGER;
+BEGIN RETURN Look(stream, FALSE)
+END Unwatch;
+END Net.TCP.

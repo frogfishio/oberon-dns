@@ -1,0 +1,83 @@
+MODULE Net.UDP;
+(* FOR TESTS ONLY. In place of real datagrams: what the test has queued, from any address that it likes. *)
+IMPORT IP := Net.IP, IO, Time;
+
+CONST Busy* = IO.Busy; WrongFamily* = 11; TooLarge* = 12; MaxReplies = 8;
+
+TYPE Socket* = RECORD open: BOOLEAN END;
+     Reply = RECORD peer: IP.Endpoint; last: INTEGER END;
+
+VAR bindStatus, sendStatus, receiveStatus: INTEGER;
+    stalls: INTEGER;   (* sends that must be tried again first *)
+    binds*, sends*, closes*: INTEGER; server*: IP.Endpoint;
+    query: ARRAY 512 OF BYTE; size: INTEGER;
+    replies: ARRAY MaxReplies OF Reply; queued, next: INTEGER;
+    flooding: BOOLEAN; begun: Time.Instant;
+
+PROCEDURE Reset*;
+BEGIN
+  bindStatus := 0; sendStatus := 0; receiveStatus := 0; stalls := 0; binds := 0; sends := 0; closes := 0;
+  queued := 0; next := 0; flooding := FALSE
+END Reset;
+
+(* Let these calls fail from now on. IO.Ok is no failure. *)
+PROCEDURE Refuse*(bind, send, receive: INTEGER);
+BEGIN bindStatus := bind; sendStatus := send; receiveStatus := receive
+END Refuse;
+
+PROCEDURE Stall*(times: INTEGER);
+BEGIN stalls := times
+END Stall;
+
+(* Queue a perfect answer to whatever is asked, 192.0.2.last, from this peer. *)
+PROCEDURE Queue*(peer: STRING; last: INTEGER);
+BEGIN ASSERT(IP.ParseEndpoint(peer, replies[queued].peer)); replies[queued].last := last; INC(queued)
+END Queue;
+
+(* From now on there is always one more datagram, from the wrong address. Nobody may read them for long. *)
+PROCEDURE Flood*;
+VAR clock: Time.Clock;
+BEGIN Queue("192.0.2.99:53", 66); flooding := TRUE; Time.Now(clock, begun)
+END Flood;
+
+PROCEDURE Bind*(VAR socket: Socket; local: IP.Endpoint): INTEGER;
+BEGIN
+  INC(binds); ASSERT(~socket.open & (IP.Port(local) = 0)); socket.open := bindStatus = IO.Ok
+RETURN bindStatus
+END Bind;
+
+PROCEDURE SendTo*(VAR socket: Socket; peer: IP.Endpoint; src: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  ASSERT(socket.open); INC(sends); server := peer; size := count; status := sendStatus;
+  FOR i := 0 TO count - 1 DO query[i] := src[start + i] END;
+  IF stalls > 0 THEN DEC(stalls); status := IO.WouldBlock END
+RETURN status
+END SendTo;
+
+PROCEDURE ReceiveFrom*(VAR socket: Socket; VAR dst: ARRAY OF BYTE; start, count: INTEGER;
+                       VAR peer: IP.Endpoint; VAR n: INTEGER): INTEGER;
+VAR i, status: INTEGER; clock: Time.Clock; spent: Time.Duration;
+
+  PROCEDURE Put(b: INTEGER);
+  BEGIN dst[start + n] := b; INC(n)
+  END Put;
+
+BEGIN
+  ASSERT(socket.open); n := 0; status := receiveStatus;
+  IF (status = IO.Ok) & (next = queued) THEN status := IO.WouldBlock
+  ELSIF status = IO.Ok THEN
+    FOR i := 0 TO size - 1 DO Put(query[i]) END;
+    dst[start + 2] := 81H; dst[start + 3] := 80H; dst[start + 7] := 1;
+    Put(192); Put(12); Put(0); Put(1); Put(0); Put(1); Put(0); Put(0); Put(0); Put(9); Put(0); Put(4);
+    Put(192); Put(0); Put(2); Put(replies[next].last); peer := replies[next].peer; INC(next);
+    IF flooding THEN next := 0; ASSERT(Time.Since(clock, begun, spent) & (Time.InSeconds(spent) < 5)) END
+  END
+RETURN status
+END ReceiveFrom;
+
+PROCEDURE Close*(VAR socket: Socket): INTEGER;
+BEGIN ASSERT(socket.open); socket.open := FALSE; INC(closes)
+RETURN IO.Ok
+END Close;
+END Net.UDP.

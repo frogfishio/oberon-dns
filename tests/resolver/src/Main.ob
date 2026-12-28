@@ -1,0 +1,353 @@
+MODULE Main;
+(* The resolver against scripted name servers in a second process, over loopback. Every call here names its
+   servers. Calls that would use those of the system belong in tests/scripted, which has no sockets, so
+   that not even a broken library can send a packet off this machine. *)
+IMPORT Children := Process.Children, DNS, Dial := DNS.Dial, Hosts := DNS.Hosts, Files := IO.Files, IO, IP := Net.IP, Process, R := Raw, S := Script, Silent,
+       System := DNS.System, TCP := Net.TCP, Text, Time;
+
+CONST Host = "www.example.org";
+
+VAR listener: TCP.Listener; control, program: STRING; child: Children.Child; begun: Time.Instant; clock: Time.Clock;
+    settings, both: DNS.Settings;   (* with server a, and with a and b *)
+
+PROCEDURE Millis(): INTEGER;
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, d))
+RETURN Time.InMilliseconds(d)
+END Millis;
+
+PROCEDURE Launch(scene: INTEGER);
+VAR args: ARRAY 2 OF STRING; ports: BYTES; home, first: STRING;
+BEGIN
+  args[0] := Text.FromInt(scene); args[1] := control;
+  ASSERT(Children.Start(child, program, args, 2) = Children.Ok); ports := R.Learn(listener);
+  IF scene = S.Six THEN home := "[::1]:" ELSE home := "127.0.0.1:" END;
+  DNS.Defaults(settings); settings.family := IP.IPv4; first := home + Text.FromInt(ports[0] * 256 + ports[1]);
+  settings.servers := first;
+  settings.millis := 30000; settings.tryMillis := 25000;   (* so long that a slow computer does not get there; tests/timed looks at the limits *)
+  both := settings;
+  both.servers := " " + first + "  " + home + Text.FromInt(ports[2] * 256 + ports[3]) + " "; Time.Now(clock, begun)
+END Launch;
+
+(* The servers saw what they expected, and nothing more. *)
+PROCEDURE Over;
+VAR outcome: Children.Outcome;
+BEGIN ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok); ASSERT(Children.Succeeded(outcome))
+END Over;
+
+PROCEDURE Shown(found: DNS.Addresses): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO found.count - 1 DO text := text + (IP.Format(found.items[i]) + " ") END
+RETURN text
+END Shown;
+
+(* One lookup. A failure must leave the result alone. *)
+PROCEDURE Ends(settings: DNS.Settings; status: INTEGER; want: STRING);
+VAR found: DNS.Addresses;
+BEGIN
+  found.count := 77; ASSERT(DNS.LookupWith(Host, settings, found) = status);
+  IF status = DNS.Ok THEN ASSERT(Shown(found) = want); ASSERT(found.complete) ELSE ASSERT(found.count = 77) END
+END Ends;
+
+PROCEDURE Addresses;
+VAR found: DNS.Addresses; got: DNS.Answer; i: INTEGER;
+BEGIN
+  Launch(S.Both); settings.family := 0; ASSERT(DNS.LookupWith("www.Example.Org.", settings, found) = DNS.Ok);
+  ASSERT(Shown(found) = "192.0.2.1 192.0.2.2 2001:db8::1 "); ASSERT(found.complete); Over;
+  Launch(S.Six); settings.family := 0; Ends(settings, DNS.Ok, "2001:db8::1 "); Over;
+  Launch(S.Aliases); settings.family := 0; Ends(settings, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Missing); settings.family := 0; Ends(settings, DNS.NoName, ""); Over;
+  Launch(S.Empty); settings.family := 0; Ends(settings, DNS.NoRecord, ""); Over;
+  Launch(S.Loop); Ends(settings, DNS.AliasLoop, ""); Over;
+  Launch(S.Astray);
+  Ends(settings, DNS.NoName, ""); Ends(settings, DNS.NoName, ""); Over;
+  Launch(S.Own); ASSERT(DNS.LookupWith("x.local", settings, found) = DNS.Ok); Over;
+
+  (* What is known of one family is given, and said to be half. *)
+  Launch(S.HalfKnown); settings.family := 0; ASSERT(DNS.LookupWith(Host, settings, found) = DNS.Ok);
+  ASSERT(Shown(found) = "192.0.2.1 "); ASSERT(~found.complete); Over;
+  Launch(S.OtherHalf); settings.family := 0; ASSERT(DNS.LookupWith(Host, settings, found) = DNS.Ok);
+  ASSERT(Shown(found) = "2001:db8::1 "); ASSERT(~found.complete); Over;
+  Launch(S.Doubt); settings.family := 0; Ends(settings, DNS.ServerFailure, ""); Over;
+
+  Launch(S.Most); ASSERT(DNS.LookupWith(Host, settings, found) = DNS.Ok); ASSERT(found.count = 128);
+  FOR i := 0 TO 127 DO ASSERT(IP.Format(found.items[i]) = "192.0.0." + Text.FromInt(i + 1)) END; Over;
+  Launch(S.TooMany); Ends(settings, DNS.TooLarge, ""); Over;
+  Launch(S.ManySix); settings.family := 0; settings.graceMillis := 10000; Ends(settings, DNS.TooLarge, ""); Over;   (* nor is the second family cut *)
+
+  (* Only what belongs to the name, in class Internet and among the answers. *)
+  Launch(S.Medley); Ends(settings, DNS.Ok, "192.0.2.1 "); settings.family := IP.IPv6; Ends(settings, DNS.Ok, "2001:db8::1 ");
+  ASSERT(DNS.QueryWith(Host, DNS.A, settings, got) = DNS.Ok); ASSERT((got.count = 1) & (IP.Format(got.records[0].address) = "192.0.2.1")); Over;
+  Launch(S.Heavy); Ends(settings, DNS.Ok, "192.0.2.1 "); Over
+END Addresses;
+
+(* Both families are asked at once, and one that is silent is waited for as long as the grace. That it is not longer, tests/timed shows. *)
+PROCEDURE Families;
+
+  PROCEDURE Half(scene, grace, least: INTEGER; want: STRING);
+  VAR found: DNS.Addresses;
+  BEGIN
+    Launch(scene); settings.family := 0; settings.graceMillis := grace;
+    ASSERT(DNS.LookupWith(Host, settings, found) = DNS.Ok); ASSERT(Millis() >= least);
+    ASSERT(Shown(found) = want); ASSERT(found.complete = (scene = S.LateSix)); Over
+  END Half;
+
+BEGIN
+  Launch(S.Together); settings.family := 0; Ends(settings, DNS.Ok, "192.0.2.1 2001:db8::1 "); Over;
+  Half(S.NoSix, DNS.DefaultGraceMillis, 249, "192.0.2.1 "); Half(S.NoFour, DNS.DefaultGraceMillis, 249, "2001:db8::1 ");
+  Half(S.NoSix, 700, 699, "192.0.2.1 "); Half(S.NoSix, 0, 0, "192.0.2.1 ");
+  Half(S.LateSix, 20000, 299, "192.0.2.1 2001:db8::1 ");
+  (* No address, no hurry. *)
+  Launch(S.Tardy); settings.family := 0; settings.graceMillis := 0; Ends(settings, DNS.Ok, "2001:db8::1 "); ASSERT(Millis() >= 699); Over
+END Families;
+
+(* ---- Dial ---- *)
+
+PROCEDURE Listening(VAR server: TCP.Listener; at: STRING; VAR port: INTEGER);
+VAR here: IP.Endpoint;
+BEGIN
+  ASSERT(IP.ParseEndpoint(at + ":" + Text.FromInt(port), here)); ASSERT(TCP.Listen(server, here, 8) = IO.Ok);
+  ASSERT(TCP.Port(server, port) = IO.Ok)
+END Listening;
+
+(* So many connections have come to server, and no more. *)
+PROCEDURE Came(VAR server: TCP.Listener; want: INTEGER): BOOLEAN;
+VAR stream: TCP.Stream; n, waits: INTEGER;
+BEGIN
+  n := 0; waits := 0;
+  WHILE (n < want) & (waits < 10000) DO
+    IF TCP.Accept(server, stream) = IO.Ok THEN INC(n); ASSERT(TCP.Close(stream) = IO.Ok) ELSE R.Pause(1); INC(waits) END
+  END;
+  R.Pause(20); WHILE TCP.Accept(server, stream) = IO.Ok DO INC(n); ASSERT(TCP.Close(stream) = IO.Ok) END
+RETURN n = want
+END Came;
+
+PROCEDURE Local;
+VAR address: IP.Address;
+
+  PROCEDURE Is(text: STRING; want: BOOLEAN);
+  BEGIN ASSERT(IP.Parse(text, address)); ASSERT(Dial.IsLoopback(address) = want)
+  END Is;
+
+BEGIN
+  Is("127.0.0.1", TRUE); Is("127.255.255.255", TRUE); Is("::1", TRUE); Is("::ffff:127.0.0.1", TRUE); Is("::ffff:127.9.9.9", TRUE);
+  Is("126.255.255.255", FALSE); Is("128.0.0.0", FALSE); Is("0.0.0.0", FALSE); Is("0.0.0.1", FALSE); Is("::", FALSE); Is("::2", FALSE);
+  Is("1::1", FALSE); Is("::1:1", FALSE); Is("::ffff:128.0.0.1", FALSE); Is("::127.0.0.1", FALSE); Is("::fffe:127.0.0.1", FALSE);
+  Is("7f00::1", FALSE); Is("1::ffff:127.0.0.1", FALSE)
+END Local;
+
+(* Real connections, and only to addresses where this program itself listens or that nobody has: any other port of this computer may belong to another
+   program at any time. What needs an address that refuses, and all that is about times, is in tests/timed. *)
+PROCEDURE Connections;
+VAR o: Dial.Options; got: Dial.Report; four, six: TCP.Listener; stream: TCP.Stream; at4, at6, hangs, seen: INTEGER;
+
+  PROCEDURE Works(host: STRING; port: INTEGER; want: STRING);
+  BEGIN
+    ASSERT(Dial.Connect(stream, host, port, o, got) = Dial.Ok); ASSERT(IP.Format(got.address) = want); ASSERT(got.loopback & (got.lookup = DNS.Ok));
+    ASSERT(TCP.LocalPort(stream, seen) = IO.Ok); ASSERT(Came(four, ORD(want = "127.0.0.1")) & Came(six, ORD(want = "::1"))); ASSERT(TCP.Close(stream) = IO.Ok)
+  END Works;
+
+BEGIN
+  at4 := 0; Listening(four, "127.0.0.1", at4); at6 := 0; Listening(six, "[::1]", at6); Dial.Defaults(o);
+  Works("127.0.0.1", at4, "127.0.0.1"); Works("localhost", at4, "127.0.0.1"); Works("::1", at6, "::1"); Works("[::1]", at6, "::1");
+  Launch(S.Here); o.lookup := settings; o.millis := 60000; Works(Host, at4, "127.0.0.1"); Over;
+  Silent.Begin(hangs); o.millis := 700; Time.Now(clock, begun);
+  ASSERT(Dial.Connect(stream, "127.0.0.2", hangs, o, got) = Dial.TimedOut); ASSERT((got.found = 1) & (Millis() >= 699));
+  ASSERT(TCP.LocalPort(stream, seen) # IO.Ok); Silent.End;
+  ASSERT((TCP.CloseListener(four) = IO.Ok) & (TCP.CloseListener(six) = IO.Ok))
+END Connections;
+
+PROCEDURE Trust;
+VAR i: INTEGER;
+BEGIN
+  Launch(S.Forgeries); Ends(settings, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Late); settings.tryMillis := 2000; Ends(settings, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.TwoFrames); Ends(settings, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Many); FOR i := 1 TO 40 DO Ends(settings, DNS.Ok, "192.0.2.1 ") END; Over
+END Trust;
+
+PROCEDURE Deadlines;
+
+  PROCEDURE InTime(scene: INTEGER);
+  BEGIN
+    Launch(scene); settings.millis := 400; IF scene = S.Silent THEN settings.millis := 2000; settings.tryMillis := 100 END;
+    Ends(settings, DNS.TimedOut, ""); ASSERT(Millis() >= settings.millis - 1); Over
+  END InTime;
+
+BEGIN
+  InTime(S.Flood); InTime(S.Silent); InTime(S.Stalled); InTime(S.Drip)
+END Deadlines;
+
+PROCEDURE Failures;
+BEGIN
+  Launch(S.Second); Ends(both, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Headless); Ends(both, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Referral); Ends(both, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Garbled); Ends(both, DNS.Ok, "192.0.2.1 "); Over;
+  Launch(S.Dead); both.tryMillis := 2000; Ends(both, DNS.Ok, "192.0.2.1 "); ASSERT(Millis() >= 1999); Over;
+  Launch(S.Refusing); Ends(both, DNS.ServerFailure, ""); Over;
+  Launch(S.AllGarbled); Ends(settings, DNS.Corrupt, ""); Over;
+  Launch(S.Mixed); Ends(both, DNS.ServerFailure, ""); Over;
+  Launch(S.Cut); Ends(settings, DNS.Corrupt, ""); Over
+END Failures;
+
+PROCEDURE Kinds;
+VAR got: DNS.Answer; text, want: STRING; address: IP.Address;
+BEGIN
+  Launch(S.Kinds);
+  ASSERT(DNS.QueryWith(Host, DNS.MX, settings, got) = DNS.Ok); ASSERT((got.count = 4) & (got.name = Host));
+  ASSERT((got.records[0].priority = 10) & (got.records[0].host = "example.org") & (got.records[0].ttl = 2));
+  ASSERT((got.records[1].priority = 10) & (got.records[1].host = "a\\.b"));
+  ASSERT((got.records[2].priority = 20) & (got.records[2].host = "b") & (got.records[2].ttl = 1));
+  ASSERT((got.records[3].host = ".") & (got.records[3].ttl = 0) & (got.records[3].type = DNS.MX));
+  ASSERT(DNS.QueryWith("_sip._tcp.x", DNS.SRV, settings, got) = DNS.Ok); ASSERT(got.count = 1);
+  ASSERT((got.records[0].priority = 1) & (got.records[0].weight = 2) & (got.records[0].port = 5060)
+         & (got.records[0].host = "b"));
+  ASSERT(IP.Parse("192.0.2.1", address)); ASSERT(DNS.ReverseName(address) = "1.2.0.192.in-addr.arpa");
+  ASSERT(DNS.QueryWith(DNS.ReverseName(address), DNS.PTR, settings, got) = DNS.Ok);
+  ASSERT(got.records[0].host = "1.2.0.192.in-addr.arpa");
+  ASSERT(DNS.QueryWith(".", DNS.NS, settings, got) = DNS.Ok);
+  ASSERT((got.name = ".") & (got.records[0].host = "b"));
+  ASSERT(DNS.QueryWith(Host, DNS.TXT, settings, got) = DNS.Ok); ASSERT(got.count = 2);
+  ASSERT(DNS.AsText(got.records[0], text) = DNS.Ok); ASSERT(text = "\u{e4}b");
+  ASSERT(got.records[0].data = R.Hex("02c3a4 00 0162"));
+  ASSERT(DNS.AsText(got.records[1], text) = DNS.NotText); ASSERT(text = "\u{e4}b");
+  (* An SOA with one byte too few is refused, and names in a right one are written out. *)
+  ASSERT(DNS.QueryWith(Host, 6, settings, got) = DNS.Corrupt); ASSERT(got.count = 2);
+  ASSERT(DNS.QueryWith(Host, 6, settings, got) = DNS.Ok);
+  ASSERT(got.records[0].data = R.Hex("016200" + S.Www + "0102030405060708090a0b0c0d0e0f1011121314"));
+  ASSERT(DNS.QueryWith(Host, 257, settings, got) = DNS.Ok);
+  ASSERT((got.count = 1) & (got.records[0].type = 257) & (got.records[0].data = R.Hex("000161")));
+  ASSERT(DNS.QueryWith(Host, DNS.CNAME, settings, got) = DNS.Ok);
+  ASSERT((got.name = Host) & (got.records[0].host = "b")); Over;
+
+  Launch(S.LongText); ASSERT(DNS.QueryWith(Host, DNS.TXT, settings, got) = DNS.Ok);
+  ASSERT(DNS.AsText(got.records[0], text) = DNS.Ok); ASSERT(Text.Repeat("x", 2550, want)); ASSERT(text = want); Over;
+
+  Launch(S.Records); ASSERT(DNS.QueryWith(Host, DNS.A, settings, got) = DNS.Ok); ASSERT(got.count = 256);
+  ASSERT(IP.Format(got.records[255].address) = "192.0.1.0"); got.count := 5;
+  ASSERT(DNS.QueryWith(Host, DNS.A, settings, got) = DNS.TooLarge); ASSERT(got.count = 5); Over
+END Kinds;
+
+PROCEDURE Configuration;
+VAR servers: STRING; report: Files.Report; why: INTEGER;
+
+  PROCEDURE Reads(content, want: STRING);
+  BEGIN
+    ASSERT(Files.WriteText("resolv.conf", content, report) = IO.Ok); servers := "kept";
+    IF want = "" THEN ASSERT(System.ServersIn("resolv.conf", servers) = System.NoServers); ASSERT(servers = "kept")
+    ELSE ASSERT(System.ServersIn("resolv.conf", servers) = System.Ok); ASSERT(servers = want)
+    END
+  END Reads;
+
+BEGIN
+  Reads("# comment\nsearch example.org\nnameserver 192.0.2.1\nnameserver\t2001:db8::1  # why\noptions ndots:1\n",
+        "192.0.2.1 2001:db8::1");
+  Reads("nameserver 192.0.2.1", "192.0.2.1"); Reads("nameserver 192.0.2.1\r\nnameserver 192.0.2.2\r\n", "192.0.2.1 192.0.2.2");
+  Reads("", ""); Reads("\n\n", ""); Reads("nameserver", ""); Reads("nameserver \nnameserver x\n", "");
+  Reads("#nameserver 192.0.2.1\n;nameserver 192.0.2.1\nnameservers 192.0.2.1\n nameserver 192.0.2.1\n", "");
+  Reads("nameserver fe80::1%en0\nnameserver 192.0.2.300\nnameserver 192.0.2.4\n", "192.0.2.4");
+  Reads("nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\nnameserver 192.0.2.4\n", "192.0.2.1 192.0.2.2 192.0.2.3");
+  ASSERT(Files.Remove("resolv.conf", why) = IO.Ok); ASSERT(System.ServersIn("resolv.conf", servers) = System.NoServers)
+END Configuration;
+
+(* The lines of a hosts file that a name finds. *)
+PROCEDURE HostsFile;
+VAR report: Files.Report; why, i, n: INTEGER; pad, long: STRING; few: ARRAY 3 OF IP.Address; file: Files.File;
+    block: ARRAY 65536 OF BYTE; args: ARRAY 3 OF STRING; child: Children.Child; outcome: Children.Outcome;
+
+  PROCEDURE Finds(name, want: STRING);
+  VAR found: DNS.Addresses; status: INTEGER;
+  BEGIN
+    found.count := 77; status := Hosts.Find("hosts", name, 0, found.items, found.count); ASSERT(Shown(found) = want);
+    IF want = "" THEN ASSERT(status = DNS.NoName) ELSE ASSERT(status = DNS.Ok) END
+  END Finds;
+
+  (* The name stands there, but with no address that could be used. *)
+  PROCEDURE Bare(name: STRING);
+  VAR n: INTEGER;
+  BEGIN n := 77; ASSERT(Hosts.Find("hosts", name, 0, few, n) = DNS.NoRecord); ASSERT(n = 0)
+  END Bare;
+
+  PROCEDURE Write(content: STRING);
+  BEGIN ASSERT(Files.WriteText("hosts", content, report) = IO.Ok)
+  END Write;
+
+  (* Every place in a line meets the end of a block once: before, at and after it. *)
+  PROCEDURE Edges(line, name, want: STRING);
+  VAR room: INTEGER; pad: STRING;
+  BEGIN
+    FOR room := 0 TO LEN(line) + 1 DO
+      ASSERT(Text.Repeat("#", 16384 - room - 1, pad)); Write(pad + "\n" + line); Finds(name, want)
+    END
+  END Edges;
+
+BEGIN
+  Finds("a", "");   (* no file *)
+  ASSERT(Text.Repeat("1", 70, pad));
+  Write("# 192.0.2.9 a\n192.0.2.1 a b.Example C # d\n\n  2001:db8::1\tA\r\n192.0.2.2 ab a. #a\n192.0.2.3 b.example\n" +
+        "192.0.2.300 a\nfe80::1%lo0 a\n192.0.2.4\na 192.0.2.5\n192.0.2.6 x#a\n#a\n192.0.2.7 \u{e4} a\nfe80::1%lo0 z\n" + pad + " l");
+  Finds("a", "192.0.2.1 2001:db8::1 192.0.2.2 192.0.2.7 "); Finds("A.", "192.0.2.1 2001:db8::1 192.0.2.2 192.0.2.7 ");
+  Finds("B.EXAMPLE", "192.0.2.1 192.0.2.3 "); Finds("c", "192.0.2.1 "); Finds("ab", "192.0.2.2 "); Finds("x", "192.0.2.6 ");
+  Bare("z"); Bare("l"); Finds("d", ""); Finds("example", ""); Finds("b", ""); Finds("192.0.2.1", ""); Finds("", ""); Finds(".", "");
+  Write(""); Finds("a", ""); Write("192.0.2.1"); Finds("a", ""); Write("192.0.2.1 "); Finds("a", "");
+  Write(pad + " a\n192.0.2.1 a"); Finds("a", "192.0.2.1 ");
+  Write("192.0.2.1 a\n2001:db8::1 a\n192.0.2.2 a\n192.0.2.3 a\n"); n := 77;
+  ASSERT(Hosts.Find("hosts", "a", 0, few, n) = DNS.TooLarge); ASSERT(n = 0);
+  ASSERT(Hosts.Find("hosts", "a", IP.IPv4, few, n) = DNS.Ok); ASSERT((n = 3) & (IP.Format(few[2]) = "192.0.2.3"));
+  ASSERT(Hosts.Find("hosts", "a", IP.IPv6, few, n) = DNS.Ok); ASSERT((n = 1) & (IP.Format(few[0]) = "2001:db8::1"));
+  Write("192.0.2.1 a"); ASSERT(Hosts.Find("hosts", "a", IP.IPv6, few, n) = DNS.NoRecord); ASSERT(n = 0);
+  Write("192.0.2.1 a..\n192.0.2.2 aa\n192.0.2.3 .a\n192.0.2.4 a.b"); Finds("a", "");
+
+  Edges("192.0.2.1 ab.cd # x\r\n192.0.2.2 abc ab.cd.\r\n192.0.2.3 ab.cx\r\n192.0.2.4 ab.cd", "Ab.cd", "192.0.2.1 192.0.2.2 192.0.2.4 ");
+  (* A line of 1 MB, with the name at its end, and a word that is as long. *)
+  long := " b"; FOR i := 1 TO 19 DO long := long + long END; Write("192.0.2.1" + long + " ab.cd\n192.0.2.2 ab.cd");
+  Finds("ab.cd", "192.0.2.1 192.0.2.2 "); long := "b"; FOR i := 1 TO 20 DO long := long + long END;
+  Write("192.0.2.1 " + long + " ab.cd\n" + long + " ab.cd\n192.0.2.2 ab.cd"); Finds("ab.cd", "192.0.2.1 192.0.2.2 ");
+
+  (* 20 MB, and the name in the last line. *)
+  ASSERT(Files.OpenTruncate(file, "hosts") = IO.Ok);
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := ORD("192.0.2.9 x.example www.example\n"[i MOD 32]) END;
+  FOR i := 1 TO 320 DO ASSERT(Files.WriteAll(file, block, n) = IO.Ok) END;
+  block := "192.0.2.1 ab.cd"::bytes; ASSERT((Files.WriteSome(file, block, 0, 15, n) = IO.Ok) & (n = 15)); ASSERT(Files.Close(file) = IO.Ok);
+  Finds("ab.cd", "192.0.2.1 ");
+
+  (* A file that is there and cannot be read is not the same as none. *)
+  Write("192.0.2.1 a"); args[0] := "000"; args[1] := "hosts"; ASSERT(Children.Start(child, "/bin/chmod", args, 2) = Children.Ok);
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok); ASSERT(Children.Succeeded(outcome)); n := 77;
+  ASSERT(Hosts.Find("hosts", "a", 0, few, n) = DNS.HostsUnreadable); ASSERT(n = 0); ASSERT(Files.Remove("hosts", why) = IO.Ok);
+
+  (* Thousands of searches with room for few open files. *)
+  args[0] := "-c"; args[1] := "ulimit -n 32; exec \"$0\" files"; args[2] := program;
+  ASSERT(Children.Start(child, "/bin/sh", args, 3) = Children.Ok); ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  ASSERT(Children.Succeeded(outcome))   (* no file stays open *)
+END HostsFile;
+
+(* Every way a search can end, again and again. *)
+PROCEDURE Again;
+VAR report: Files.Report; few: ARRAY 1 OF IP.Address; i, n, why: INTEGER;
+BEGIN
+  ASSERT(Files.WriteText("hosts", "192.0.2.1 a\n192.0.2.2 b\n192.0.2.3 b\n", report) = IO.Ok);
+  FOR i := 1 TO 3000 DO
+    ASSERT(Hosts.Find("hosts", "a", 0, few, n) = DNS.Ok); ASSERT(Hosts.Find("hosts", "b", 0, few, n) = DNS.TooLarge);
+    ASSERT(Hosts.Find("hosts", "c", 0, few, n) = DNS.NoName); ASSERT(Hosts.Find("nothing", "a", 0, few, n) = DNS.NoName)
+  END;
+  ASSERT(Files.Remove("hosts", why) = IO.Ok)
+END Again;
+
+PROCEDURE main(): INTEGER;
+VAR here: IP.Endpoint; scene, at, number: INTEGER; text: STRING;
+BEGIN
+  IF (Process.Argument(0, text) = Process.Ok) & (text = "files") THEN Again
+  ELSIF text # "" THEN
+    ASSERT(Text.ParseInt(text, scene, at) = 0); ASSERT(Process.Argument(1, control) = Process.Ok); S.Play(scene, control)
+  ELSE
+    ASSERT(Process.ProgramName(program) = Process.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:0", here));
+    ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); ASSERT(TCP.Port(listener, number) = IO.Ok);
+    control := Text.FromInt(number);
+    Configuration; HostsFile; Addresses; Families; Local; Connections; Trust; Deadlines; Failures; Kinds;
+    ASSERT(TCP.CloseListener(listener) = IO.Ok)
+  END
+RETURN 0 END main;
+END Main.

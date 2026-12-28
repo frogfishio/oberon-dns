@@ -1,0 +1,12 @@
+MODULE DNS.Internal.Status;
+(* Internal: may change in any version. The one numbering of statuses, free of STRING so that DNS.Message works without a heap.
+   Clients read these names from the module they use. *)
+
+CONST Ok* = 0; InvalidRange* = 1; InvalidName* = 2; NotASCII* = 3; LocalOnly* = 4; NoServers* = 5;
+      NoName* = 6; NoRecord* = 7; ServerFailure* = 8; Corrupt* = 9; TimedOut* = 10; Unreachable* = 11;
+      AliasLoop* = 12; TooLarge* = 13; NoRandom* = 14; Failed* = 15; NotText* = 16;
+      (* Only from DNS.Message. *)
+      NoSpace* = 17; Done* = 18; Mismatch* = 19; Truncated* = 20; Alias* = 21;
+      (* From DNS and DNS.Hosts. *)
+      HostsUnreadable* = 22;
+END DNS.Internal.Status.

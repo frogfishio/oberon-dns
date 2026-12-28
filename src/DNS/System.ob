@@ -1,0 +1,67 @@
+(** The name servers in /etc/resolv.conf. macOS may use others that this file does not show. *)
+MODULE DNS.System;
+IMPORT Files := IO.Files, IO, IP := Net.IP, S := DNS.Internal.Status;
+
+CONST
+  (** At least one server was found. *)
+  Ok* = S.Ok;
+  (** The file cannot be read, or names no usable server. *)
+  NoServers* = S.NoServers;
+  (** Where the system keeps the names of its servers. *)
+  Path* = "/etc/resolv.conf";
+  (** The most servers taken from the file, as in the C library. The others are passed over. *)
+  MaxServers* = 3;   (* LIMITS.md#servers-of-the-system *)
+  MaxFile = 65536;   (* LIMITS.md#size-of-resolv-conf *)
+
+(** The usable name servers in a file of this format, in order and separated by spaces, as in the
+   servers setting of DNS. Lines that do not name a server are passed over, and so are addresses with
+   a zone, such as fe80::1%en0. NoServers: the file cannot be read or names none. servers stays. *)
+PROCEDURE ServersIn*(path: STRING; VAR servers: STRING): INTEGER;
+VAR data: BYTES; report: Files.Report; list, word: STRING; address: IP.Address; i, count, status: INTEGER;
+
+  PROCEDURE Blank(): BOOLEAN;
+  RETURN (data[i] = 32) OR (data[i] = 9)
+  END Blank;
+
+  PROCEDURE LineEnd(): BOOLEAN;
+  RETURN (i = LEN(data)) OR (data[i] = 10) OR (data[i] = 13)
+  END LineEnd;
+
+  (* The next word of this line, cut after a length that no address reaches. *)
+  PROCEDURE Word(): STRING;
+  VAR w: STRING;
+  BEGIN
+    WHILE ~LineEnd() & Blank() DO INC(i) END;
+    WHILE ~LineEnd() & ~Blank() DO
+      IF LEN(w) < 64 THEN w := w + STR(CHR(data[i])) END;   (* LIMITS.md#text-of-an-address *)
+      INC(i)
+    END
+  RETURN w
+  END Word;
+
+BEGIN
+  i := 0; count := 0;
+  IF Files.ReadAll(path, MaxFile, data, report) = IO.Ok THEN
+    WHILE i < LEN(data) DO
+      (* The keyword must begin the line. *)
+      IF ~LineEnd() & ~Blank() & (count < MaxServers) & (Word() = "nameserver") THEN
+        word := Word();
+        IF IP.Parse(word, address) THEN
+          IF count > 0 THEN list := list + " " END;
+          list := list + word; INC(count)
+        END
+      END;
+      WHILE ~LineEnd() DO INC(i) END;
+      IF i < LEN(data) THEN INC(i) END
+    END
+  END;
+  IF count > 0 THEN status := Ok; servers := list ELSE status := NoServers END
+RETURN status
+END ServersIn;
+
+(** As ServersIn, for the file of the system. Put the result into Settings.servers of DNS to ask these servers
+    without reading /etc/hosts. *)
+PROCEDURE Servers*(VAR servers: STRING): INTEGER;
+BEGIN RETURN ServersIn(Path, servers)
+END Servers;
+END DNS.System.

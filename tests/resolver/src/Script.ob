@@ -1,0 +1,250 @@
+MODULE Script;
+(* What the name servers do in each scene. Main plays the other side with the library. a and b are two
+   servers in the order in which Main lists them. Every scene ends by checking that nobody asks for more. *)
+IMPORT R := Raw, Text;
+
+CONST Both* = 1; Aliases* = 2; Missing* = 3; Empty* = 4; Forgeries* = 5; Flood* = 6; Silent* = 7; Late* = 8;
+      Second* = 9; Refusing* = 10; Dead* = 11; Garbled* = 12; AllGarbled* = 13; LongText* = 14; Stalled* = 15;
+      Drip* = 16; Cut* = 17; TwoFrames* = 19; Loop* = 20; HalfKnown* = 21; OtherHalf* = 22;
+      Doubt* = 23; Most* = 24; TooMany* = 25; Kinds* = 26; Astray* = 27; Many* = 28; Six* = 29; Own* = 30;
+      Referral* = 31; Records* = 32; Mixed* = 33;
+      Together* = 34; NoSix* = 35; NoFour* = 36; LateSix* = 37; Tardy* = 38; Here* = 39;
+      Medley* = 40; ManySix* = 41; Heavy* = 42; Headless* = 43;
+
+      Www* = "03777777 076578616d706c65 036f7267 00";   (* www.example.org *)
+      Owner = "c00c ";
+      Good = " 0001 0001 0000003c 0004 c0000201";        (* A 192.0.2.1 *)
+      Evil = " 0001 0001 0000003c 0004 06060606";
+      Good6 = " 001c 0001 0000003c 0010 20010db8000000000000000000000001";
+
+VAR a, b: R.Server;
+
+(* www.example.org is an alias of the name of one letter. *)
+PROCEDURE To(letter: INTEGER): STRING;
+VAR text: STRING;
+BEGIN text := Text.FromIntBase(letter, 16)
+RETURN " 0005 0001 0000003c 0003 01" + text + "00 "
+END To;
+
+PROCEDURE Quiet;
+BEGIN ASSERT(~R.More(a, 60)); ASSERT(~R.More(b, 1))
+END Quiet;
+
+(* count addresses, one after the other, over TCP *)
+PROCEDURE Addresses(count: INTEGER): BYTES;
+VAR one, result: BYTES; i: INTEGER;
+BEGIN
+  one := R.Hex(Owner + "0001 0001 0000003c 0004 c000");
+  FOR i := 1 TO count DO result := result + (one + R.Word(i)) END
+RETURN R.Response(a.query, 8180H, count, 0, result)
+END Addresses;
+
+(* The answer of a server that wants to keep us busy, 65,535 bytes: a ladder of 125 pointers with a label at each, thousands of name
+   servers whose owner and target both climb it, and 16 aliases that stand backwards before the address. *)
+PROCEDURE Laden(query: BYTES): BYTES;
+VAR data: ARRAY 65535 OF BYTE; used, count, i, below: INTEGER; head: BYTES;
+
+  PROCEDURE Put(b: INTEGER);
+  BEGIN data[used] := b; INC(used)
+  END Put;
+
+  PROCEDURE Two(w: INTEGER);
+  BEGIN Put(w DIV 256); Put(w MOD 256)
+  END Two;
+
+  PROCEDURE Kind(type, size: INTEGER);
+  BEGIN Two(type); Two(1); Two(0); Two(60); Two(size)
+  END Kind;
+
+  PROCEDURE Link(i: INTEGER);
+  BEGIN IF i = 0 THEN Put(192); Put(12) ELSE Put(1); Put(97 + i); Put(0) END
+  END Link;
+
+BEGIN
+  used := 0; head := R.Response(query, 8180H, 0, 0, R.Hex("")); FOR i := 0 TO LEN(query) - 1 DO Put(head[i]) END;
+  Two(0C00CH); Kind(99, 503); below := used; Put(1); Put(97); Put(0);
+  FOR i := 1 TO 125 DO Put(1); Put(97); Two(0C000H + below); below := used - 4 END;
+  count := 1;
+  WHILE used < 65535 - 17 * 16 - 14 DO Two(0C000H + below); Kind(2, 2); Two(0C000H + below); INC(count) END;
+  Link(16); Kind(1, 4); Two(0C000H); Two(0201H);
+  FOR i := 15 TO 0 BY -1 DO Link(i); Kind(5, 3); Link(i + 1) END; INC(count, 17);
+  data[6] := count DIV 256; data[7] := count MOD 256
+RETURN BYTES(data)
+END Laden;
+
+PROCEDURE Stream(data: BYTES; chunk, rest: INTEGER): BOOLEAN;
+BEGIN RETURN R.Write(a, R.Word(LEN(data)) + data, chunk, rest)
+END Stream;
+
+PROCEDURE Forge;
+VAR query, wrong: BYTES;
+BEGIN
+  R.Expect(a, Www, 1); query := a.query;
+  R.Send(a, a, R.Word((R.Id(a) + 1) MOD 65536) + R.Part(R.Response(query, 8180H, 1, 0, R.Hex(Owner + Evil)), 2, 47));
+  R.Send(a, a, R.Response(query, 0100H, 1, 0, R.Hex(Owner + Evil)));          (* not a response *)
+  wrong := R.Part(query, 0, 12) + R.Hex("03777778 076578616d706c65 036f7267 00 0001 0001");
+  R.Send(a, a, R.Response(wrong, 8180H, 1, 0, R.Hex(Owner + Evil)));          (* wwx.example.org *)
+  wrong := R.Part(query, 0, 12) + R.Hex(Www + "001c 0001");
+  R.Send(a, a, R.Response(wrong, 8180H, 1, 0, R.Hex(Owner + Evil)));          (* another type *)
+  R.Send(a, a, R.Part(query, 0, 2)); R.Send(a, a, R.Part(query, 0, 0));
+  R.Send(b, a, R.Response(query, 8180H, 1, 0, R.Hex(Owner + Evil)));          (* right, but from b *)
+  R.Pause(20); R.Answer(a, 1, Owner + Good)
+END Forge;
+
+(* Both questions are there before either is answered, each from its own port. An answer that suits the other
+   question, by its text or by its id, counts for neither. *)
+PROCEDURE Cross;
+VAR four, six: R.Server;
+BEGIN
+  R.Expect(a, Www, 1); four := a; R.Expect(a, Www, 28); six := a;
+  ASSERT(R.PeerPort(four) # R.PeerPort(six));
+  R.Send(a, four, R.Response(six.query, 8180H, 1, 0, R.Hex(Owner + Good6)));
+  R.Send(a, six, R.Response(four.query, 8180H, 1, 0, R.Hex(Owner + Evil)));
+  R.Send(a, six, R.Word((R.Id(six) + 1) MOD 65536) + R.Part(R.Response(six.query, 8180H, 0, 0, R.Hex("")), 2, 31));
+  R.Pause(20); R.Send(a, six, R.Response(six.query, 8180H, 1, 0, R.Hex(Owner + Good6)));
+  R.Send(a, four, R.Response(four.query, 8180H, 1, 0, R.Hex(Owner + Good)))
+END Cross;
+
+PROCEDURE CountDraws;
+CONST N = 40;
+VAR ids, ports: ARRAY N OF INTEGER; i, j, sameIds, samePorts, rises, low, high: INTEGER;
+BEGIN
+  sameIds := 0; samePorts := 0; rises := 0; low := 65535; high := 0;
+  FOR i := 0 TO N - 1 DO
+    R.Expect(a, Www, 1); ids[i] := R.Id(a); ports[i] := R.PeerPort(a); R.Answer(a, 1, Owner + Good);
+    FOR j := 0 TO i - 1 DO INC(sameIds, ORD(ids[i] = ids[j])); INC(samePorts, ORD(ports[i] = ports[j])) END;
+    IF (i > 0) & (ids[i] > ids[i - 1]) THEN INC(rises) END;
+    IF ids[i] < low THEN low := ids[i] END;
+    IF ids[i] > high THEN high := ids[i] END
+  END;
+  (* A fair source fails one of these less than once in a million runs. *)
+  ASSERT(sameIds <= 3); ASSERT((rises > 5) & (rises < 34)); ASSERT(high - low > 32768);
+  ASSERT(samePorts <= 10)
+END CountDraws;
+
+PROCEDURE Play*(scene: INTEGER; control: STRING);
+VAR i, asked, port, id, samePorts, sameIds: INTEGER; old: R.Server; text, one: STRING;
+BEGIN
+  IF scene = Six THEN R.SetHome("[::1]") END;
+  R.Open(a); R.Open(b); R.Report(control, R.Word(a.port) + R.Word(b.port));
+  IF scene = Both THEN
+    R.Expect(a, "03777777 074578616d706c65 034f7267 00", 1);     (* the case is kept as it was written *)
+    R.Answer(a, 2, Owner + Good + Owner + "0001 0001 0000003c 0004 c0000202");
+    R.Expect(a, "03777777 074578616d706c65 034f7267 00", 28); R.Answer(a, 1, Owner + Good6)
+  ELSIF scene = Six THEN R.Expect(a, Www, 1); R.Nothing(a); R.Expect(a, Www, 28); R.Answer(a, 1, Owner + Good6)
+  ELSIF scene = Own THEN R.Expect(a, "0178 056c6f63616c 00", 1); R.Answer(a, 1, Owner + Good)
+  ELSIF scene = Aliases THEN
+    R.Expect(a, Www, 1); R.Answer(a, 2, "016200" + Good + Owner + To(98));
+    R.Expect(a, Www, 28); R.Answer(a, 1, Owner + To(98)); R.Expect(a, "016200", 28); R.Nothing(a)
+  ELSIF scene = Missing THEN R.Expect(a, Www, 1); R.Fail(a, 3); R.Expect(a, Www, 28)
+  ELSIF scene = Empty THEN R.Expect(a, Www, 1); R.Nothing(a); R.Expect(a, Www, 28); R.Fail(a, 0)
+  ELSIF scene = Forgeries THEN Forge
+  ELSIF scene = Flood THEN
+    R.Expect(a, Www, 1);
+    FOR i := 1 TO 200 DO R.Send(a, a, R.Word((R.Id(a) + i) MOD 65536)); R.Pause(5) END
+  ELSIF scene = Silent THEN
+    R.Expect(a, Www, 1); asked := 1; port := R.PeerPort(a); id := R.Id(a); samePorts := 0; sameIds := 0;
+    WHILE R.More(a, 2000) DO
+      INC(asked); INC(samePorts, ORD(R.PeerPort(a) = port)); INC(sameIds, ORD(R.Id(a) = id)); port := R.PeerPort(a); id := R.Id(a)
+    END;
+    ASSERT((asked >= 3) & (asked <= 20)); ASSERT((samePorts <= 1) & (sameIds <= 1))   (* one may be the same by chance *)
+  ELSIF scene = Late THEN
+    R.Expect(a, Www, 1); old := a; R.Expect(a, Www, 1);
+    R.Send(a, old, R.Response(old.query, 8180H, 1, 0, R.Hex(Owner + Evil)));
+    IF R.Id(old) # R.Id(a) THEN R.Send(a, a, R.Response(old.query, 8180H, 1, 0, R.Hex(Owner + Evil))) END;   (* else it is right *)
+    R.Pause(20); R.Answer(a, 1, Owner + Good)
+  ELSIF scene = Second THEN
+    R.Expect(a, Www, 1); R.Fail(a, 2); R.Expect(b, Www, 1); R.Answer(b, 1, Owner + Good)
+  ELSIF scene = Refusing THEN R.Expect(a, Www, 1); R.Fail(a, 5); R.Expect(b, Www, 1); R.Fail(b, 2)
+  ELSIF scene = Referral THEN
+    R.Expect(a, Www, 1); R.Send(a, a, R.Response(a.query, 8180H, 0, 1, R.Hex("00 0002 0001 00000000 0001 00")));
+    R.Expect(b, Www, 1); R.Answer(b, 1, Owner + Good)
+  ELSIF scene = Dead THEN R.Expect(a, Www, 1); R.Expect(b, Www, 1); R.Answer(b, 1, Owner + Good)
+  ELSIF scene = Garbled THEN
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + "0001 0001 0000003c 0003 c00002");
+    R.Expect(b, Www, 1); R.Answer(b, 1, Owner + Good)
+  ELSIF scene = Mixed THEN
+    R.Expect(a, Www, 1); R.Answer(a, 2, Owner + Good); R.Expect(b, Www, 1); R.Fail(b, 2)
+  ELSIF scene = AllGarbled THEN R.Expect(a, Www, 1); R.Answer(a, 2, Owner + Good)
+  ELSIF scene = LongText THEN
+    R.Expect(a, Www, 16); R.Shorten(a); R.Accept(a);
+    ASSERT(Text.Repeat("78", 255, text)); ASSERT(Text.Repeat("ff" + text, 10, text));   (* ten pieces of x *)
+    ASSERT(Stream(R.Response(a.query, 8180H, 1, 0, R.Hex(Owner + "0010 0001 0000003c 0a00" + text)), 1, 2))
+  ELSIF scene = Stalled THEN R.Expect(a, Www, 1); R.Shorten(a); R.Accept(a); R.Left(a)
+  ELSIF scene = Drip THEN
+    R.Expect(a, Www, 1); R.Shorten(a); R.Accept(a); i := 0;
+    WHILE R.Write(a, R.Word(257), 1, 40) & (i < 100) DO INC(i) END;
+    ASSERT(i < 100)
+  ELSIF scene = Cut THEN
+    R.Expect(a, Www, 1); R.Shorten(a); R.Accept(a);
+    ASSERT(R.Write(a, R.Word(200) + R.Response(a.query, 8180H, 1, 0, R.Hex(Owner)), 1000, 0)); R.Hang(a)
+  ELSIF scene = TwoFrames THEN
+    R.Expect(a, Www, 1); R.Shorten(a); R.Accept(a);
+    ASSERT(Stream(R.Word((R.Id(a) + 1) MOD 65536) + R.Part(R.Response(a.query, 8180H, 1, 0, R.Hex(Owner + Evil)), 2, 47), 9, 1));
+    ASSERT(Stream(R.Response(a.query, 8180H, 1, 0, R.Hex(Owner + Good)), 1000, 0))
+  ELSIF scene = Loop THEN
+    (* Each name is an alias of the next, one message at a time: www, a, b, ... *)
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + To(97));
+    FOR i := 0 TO 15 DO
+      R.Expect(a, "01" + Text.FromIntBase(97 + i, 16) + "00", 1); R.Answer(a, 1, Owner + To(98 + i))
+    END
+  ELSIF scene = HalfKnown THEN
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + Good); R.Expect(a, Www, 28); R.Fail(a, 2)
+  ELSIF scene = OtherHalf THEN
+    R.Expect(a, Www, 1); R.Fail(a, 2); R.Expect(a, Www, 28); R.Answer(a, 1, Owner + Good6)
+  ELSIF scene = Doubt THEN R.Expect(a, Www, 1); R.Nothing(a); R.Expect(a, Www, 28); R.Fail(a, 2)
+  ELSIF (scene = Most) OR (scene = TooMany) THEN
+    R.Expect(a, Www, 1); R.Shorten(a); R.Accept(a);
+    ASSERT(Stream(Addresses(128 + ORD(scene = TooMany)), 1000, 0))
+  ELSIF scene = Records THEN
+    R.Expect(a, Www, 1); R.Send(a, a, Addresses(256)); R.Expect(a, Www, 1); R.Send(a, a, Addresses(257))
+  ELSIF scene = Kinds THEN
+    R.Expect(a, Www, 15);
+    R.Answer(a, 4, Owner + "000f 0001 00000001 0005 0014 016200" + Owner + "000f 0001 00000002 0004 000a c010"
+                   + Owner + "000f 0001 ffffffff 0003 0014 00" + Owner + "000f 0001 00000004 0007 000a 03612e62 00");
+    R.Expect(a, "045f736970 045f746370 0178 00", 33);
+    R.Answer(a, 1, Owner + "0021 0001 0000003c 0009 0001 0002 13c4 016200");
+    R.Expect(a, "0131 0132 0130 03313932 07696e2d61646472 0461727061 00", 12);
+    R.Answer(a, 1, Owner + "000c 0001 0000003c 0002 c00c");
+    R.Expect(a, "00", 2); R.Answer(a, 1, "00 0002 0001 0000003c 0003 016200");
+    R.Expect(a, Www, 16);
+    R.Answer(a, 2, Owner + "0010 0001 0000003c 0006 02c3a4 00 0162" + Owner + "0010 0001 0000003c 0002 01ff");
+    R.Expect(a, Www, 6); R.Answer(a, 1, Owner + "0006 0001 0000003c 0018 016200 c00c 0102030405060708090a0b0c0d0e0f10111213");
+    R.Expect(a, Www, 6);
+    R.Answer(a, 1, Owner + "0006 0001 0000003c 0019 016200 c00c 0102030405060708090a0b0c0d0e0f1011121314");
+    R.Expect(a, Www, 257); R.Answer(a, 2, Owner + "0101 0001 0000003c 0003 000161" + Owner + Good);
+    R.Expect(a, Www, 5); R.Answer(a, 1, Owner + To(98))
+  ELSIF scene = Astray THEN
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + "0005 0001 0000003c 000b 094c6f63616c686f737400");
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + "0005 0001 0000003c 0009 07696e76616c696400")
+  ELSIF scene = Many THEN CountDraws
+  ELSIF scene = Together THEN Cross
+  ELSIF scene = NoSix THEN R.Expect(a, Www, 1); R.Answer(a, 1, Owner + Good); R.Expect(a, Www, 28)
+  ELSIF scene = NoFour THEN R.Expect(a, Www, 1); R.Expect(a, Www, 28); R.Answer(a, 1, Owner + Good6)
+  ELSIF scene = LateSix THEN
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + Good); R.Expect(a, Www, 28); R.Pause(300); R.Answer(a, 1, Owner + Good6)
+  ELSIF scene = Tardy THEN
+    R.Expect(a, Www, 1); R.Nothing(a); R.Expect(a, Www, 28); R.Pause(700); R.Answer(a, 1, Owner + Good6)
+  ELSIF scene = Medley THEN
+    (* Beside the right record: one of another class whose content is no address, one of another name, an alias of a third, and
+       a last one in the wrong section. *)
+    ASSERT(Text.Repeat("78", 100, text));
+    FOR i := 1 TO 3 DO
+      IF i = 2 THEN R.Expect(a, Www, 28); id := 28; one := Good6 ELSE R.Expect(a, Www, 1); id := 1; one := Good END;
+      R.Send(a, a, R.Response(a.query, 8180H, 4, 1, R.Hex(Owner) + R.Word(id) + R.Hex("0003 0000003c 0064" + text + Owner + one
+        + "046576696c 0474657374 00") + R.Word(id) + R.Part(R.Hex(one), 2, LEN(R.Hex(one)) - 3) + R.Hex("66" + "0178 c010 0005 0001 0000003c 0002 c00c")
+        + R.Hex(Owner + one)))
+    END
+  ELSIF scene = ManySix THEN
+    R.Expect(a, Www, 1); R.Answer(a, 1, Owner + Good); R.Expect(a, Www, 28); R.Shorten(a); R.Accept(a);
+    ASSERT(Text.Repeat(Owner + Good6, 129, text)); ASSERT(Stream(R.Response(a.query, 8180H, 129, 0, R.Hex(text)), 1000, 0))
+  ELSIF scene = Heavy THEN
+    R.Expect(a, Www, 1); R.Shorten(a); R.Accept(a); ASSERT(Stream(Laden(a.query), 65537, 0))
+  ELSIF scene = Headless THEN
+    R.Expect(a, Www, 1); R.Send(a, a, R.Part(a.query, 0, 2) + R.Hex("8183 0000 0000 0000 0000"));   (* says too much without the question *)
+    R.Send(a, a, R.Part(a.query, 0, 2) + R.Hex("8181 0000 0000 0000 0000")); R.Expect(b, Www, 1); R.Answer(b, 1, Owner + Good)
+  ELSIF scene = Here THEN R.Expect(a, Www, 1); R.Answer(a, 1, Owner + " 0001 0001 0000003c 0004 7f000001")
+  END;
+  Quiet
+END Play;
+END Script.

@@ -1,0 +1,251 @@
+MODULE Maker;
+(* DNS messages by chance: every kind of record, chains of aliases, empty answers, referrals, odd names, letters
+   in either case, and names written out or compressed. Written from RFC 1035, with nothing of the library. *)
+IMPORT O := Oracle;
+
+CONST Size = 8192; Marks = 800; Names = 24;
+      A = 1; NS = 2; CNAME = 5; SOA = 6; PTR = 12; MX = 15; TXT = 16; AAAA = 28; SRV = 33;
+
+TYPE Wire* = ARRAY Size OF BYTE;
+     Mark = RECORD name: O.Name; at: INTEGER END;
+
+VAR wire*: Wire; used*, id*, type*: INTEGER; question*: O.Name;   (* the last message *)
+    chance: INTEGER;
+    marks: ARRAY Marks OF Mark; marked: INTEGER;    (* where which name stands *)
+    names: ARRAY Names OF O.Name; base: O.Name;
+
+(* Park and Miller's generator. *)
+PROCEDURE Below*(n: INTEGER): INTEGER;
+BEGIN chance := chance * 48271 MOD 2147483647
+RETURN chance MOD n
+END Below;
+
+PROCEDURE Seed*(n: INTEGER);
+BEGIN chance := n
+END Seed;
+
+PROCEDURE Byte(b: INTEGER);
+BEGIN wire[used] := b; INC(used)
+END Byte;
+
+PROCEDURE Word(n: INTEGER);
+BEGIN Byte(n DIV 256); Byte(n MOD 256)
+END Word;
+
+PROCEDURE Noise(count: INTEGER);
+BEGIN WHILE count > 0 DO Byte(Below(256)); DEC(count) END
+END Noise;
+
+(* ---- Names ---- *)
+
+PROCEDURE Label(VAR name: O.Name; text: ARRAY OF BYTE; number: INTEGER);
+VAR i, at: INTEGER;
+BEGIN
+  at := name.size; INC(name.size);
+  FOR i := 0 TO LEN(text) - 1 DO name.bytes[name.size] := text[i]; INC(name.size) END;
+  IF number >= 10 THEN name.bytes[name.size] := 48 + number DIV 10; INC(name.size) END;
+  IF number >= 0 THEN name.bytes[name.size] := 48 + number MOD 10; INC(name.size) END;
+  name.bytes[at] := name.size - at - 1
+END Label;
+
+PROCEDURE Many(VAR name: O.Name; letter: INTEGER);
+VAR text: ARRAY 63 OF BYTE; i: INTEGER;
+BEGIN FOR i := 0 TO 62 DO text[i] := letter END; Label(name, text, -1)
+END Many;
+
+(* The name from byte at on. *)
+PROCEDURE Cut(name: O.Name; at: INTEGER; VAR rest: O.Name);
+VAR i: INTEGER;
+BEGIN
+  rest.size := name.size - at;
+  FOR i := 0 TO rest.size - 1 DO rest.bytes[i] := name.bytes[at + i] END
+END Cut;
+
+PROCEDURE Join(VAR name: O.Name; tail: O.Name);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO tail.size - 1 DO name.bytes[name.size] := tail.bytes[i]; INC(name.size) END
+END Join;
+
+PROCEDURE Equal(a, b: O.Name): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  IF a.size = b.size THEN
+    WHILE (i < a.size) & (a.bytes[i] = b.bytes[i]) DO INC(i) END
+  END
+RETURN (a.size = b.size) & (i = a.size)
+END Equal;
+
+(* Letters may change their case. *)
+PROCEDURE Shout(VAR loud: O.Name);
+VAR at, i, b: INTEGER;
+BEGIN
+  at := 0;
+  WHILE loud.bytes[at] > 0 DO
+    FOR i := at + 1 TO at + loud.bytes[at] DO
+      b := loud.bytes[i];
+      IF ((b >= 97) & (b <= 122) OR (b >= 65) & (b <= 90)) & (Below(10) < 3) THEN
+        IF b >= 97 THEN DEC(b, 32) ELSE INC(b, 32) END;
+        loud.bytes[i] := b
+      END
+    END;
+    INC(at, loud.bytes[at] + 1)
+  END
+END Shout;
+
+(* Most often a pointer to where the name, or the end of it, has been written before. *)
+PROCEDURE PutName(name: O.Name);
+VAR at, i, place: INTEGER; rest: O.Name; pointed: BOOLEAN;
+BEGIN
+  at := 0; pointed := FALSE;
+  WHILE ~pointed & (name.bytes[at] > 0) DO
+    Cut(name, at, rest); place := -1;
+    FOR i := 0 TO marked - 1 DO IF (place < 0) & Equal(marks[i].name, rest) THEN place := marks[i].at END END;
+    IF (place >= 0) & (Below(10) < 8) THEN Word(49152 + place); pointed := TRUE
+    ELSE
+      IF (place < 0) & (used < 16384) & (marked < Marks) THEN marks[marked].name := rest; marks[marked].at := used; INC(marked) END;
+      FOR i := 0 TO name.bytes[at] DO Byte(name.bytes[at + i]) END;
+      INC(at, name.bytes[at] + 1)
+    END
+  END;
+  IF ~pointed THEN Byte(0) END
+END PutName;
+
+
+PROCEDURE MakeNames;
+VAR fresh: O.Name; high: ARRAY 1 OF BYTE; pick, i: INTEGER;
+BEGIN
+  base := fresh; pick := Below(5);
+  IF pick = 0 THEN Label(base, "example"::bytes, -1); Label(base, "org"::bytes, -1)
+  ELSIF pick = 1 THEN Label(base, "a"::bytes, -1)
+  ELSIF pick = 2 THEN Many(base, 120); Many(base, 121)
+  ELSIF pick = 3 THEN Label(base, "n\0t"::bytes, -1); Label(base, "te.xt"::bytes, -1)
+  END;
+  INC(base.size);
+  FOR i := 0 TO Names - 1 DO
+    names[i] := fresh; pick := Below(5);
+    IF pick = 0 THEN Label(names[i], "www"::bytes, i)
+    ELSIF pick = 1 THEN Label(names[i], "mail"::bytes, i)
+    ELSIF pick = 2 THEN Label(names[i], "_sip"::bytes, i)
+    ELSIF pick = 3 THEN high[0] := 255; Label(names[i], high, i)
+    ELSE Label(names[i], "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"::bytes, i)
+    END;
+    Join(names[i], base)
+  END
+END MakeNames;
+
+(* ---- Records ---- *)
+
+PROCEDURE Content(kind: INTEGER);
+VAR root: O.Name; i, n, pieces: INTEGER;
+BEGIN
+  root.size := 1;
+  IF kind = A THEN Noise(4)
+  ELSIF kind = AAAA THEN Noise(16)
+  ELSIF (kind = NS) OR (kind = CNAME) OR (kind = PTR) THEN PutName(names[Below(Names)])
+  ELSIF kind = MX THEN Noise(2); PutName(names[Below(Names)])
+  ELSIF kind = SRV THEN Noise(6); IF Below(25) = 0 THEN PutName(root) ELSE PutName(names[Below(Names)]) END
+  ELSIF kind = SOA THEN PutName(names[Below(Names)]); PutName(names[Below(Names)]); Noise(20)
+  ELSIF kind = TXT THEN
+    pieces := 1 + Below(3);
+    FOR i := 1 TO pieces DO n := Below(3); IF n = 2 THEN n := 9 END; Byte(n); Noise(n) END
+  ELSE Noise(Below(9))
+  END
+END Content;
+
+PROCEDURE Life;
+VAR pick: INTEGER;
+BEGIN
+  pick := Below(6);
+  CASE pick OF
+    0: Word(0); Word(0)
+  | 1: Word(0); Word(60)
+  | 2: Word(1); Word(20864)
+  | 3: Word(32767); Word(65535)
+  | 4: Word(32768); Word(0)
+  | 5: Word(65535); Word(65535)
+  END
+END Life;
+
+PROCEDURE Head(owner: O.Name; kind, class: INTEGER; VAR at: INTEGER);
+VAR loud: O.Name;
+BEGIN loud := owner; Shout(loud); PutName(loud); Word(kind); Word(class); Life; at := used; Word(0)
+END Head;
+
+PROCEDURE Fill(at: INTEGER);
+BEGIN wire[at] := (used - at - 2) DIV 256; wire[at + 1] := (used - at - 2) MOD 256
+END Fill;
+
+PROCEDURE Record(owner: O.Name; kind, class: INTEGER);
+VAR at: INTEGER;
+BEGIN Head(owner, kind, class, at); Content(kind); Fill(at)
+END Record;
+
+PROCEDURE Pick(): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  CASE Below(13) OF
+    0, 1, 2: kind := A
+  | 3, 4: kind := AAAA
+  | 5: kind := NS
+  | 6: kind := CNAME
+  | 7: kind := PTR
+  | 8: kind := MX
+  | 9: kind := TXT
+  | 10: kind := SRV
+  | 11: kind := SOA
+  | 12: kind := 257
+  END
+RETURN kind
+END Pick;
+
+(* The answers of a message are planned first and written in any order. *)
+PROCEDURE Message*;
+CONST Link = 0; Data = 1; Stray = 2; Foreign = 3;
+VAR plan, place: ARRAY 40 OF INTEGER; chain, code, shape, flags, planned, authority, extra, i, k, n, at: INTEGER; root, loud: O.Name;
+
+  PROCEDURE Add(what, where: INTEGER);
+  BEGIN plan[planned] := what; place[planned] := where; INC(planned)
+  END Add;
+
+BEGIN
+  MakeNames; marked := 0; used := 0; planned := 0; root.size := 1; type := Pick(); chain := 0;
+  IF type # CNAME THEN
+    CASE Below(9) OF
+      0, 1, 2: chain := 0
+    | 3: chain := 1
+    | 4: chain := 2
+    | 5: chain := 3
+    | 6: chain := 5
+    | 7: chain := 16
+    | 8: chain := 17
+    END
+  END;
+  CASE Below(16) OF 12, 13: code := 3 | 14: code := 2 | 15: code := 5 ELSE code := 0 END;
+  shape := Below(8);   (* 0 to 4: data, 5: an SOA, 6: other servers, 7: nothing *)
+  id := Below(65536);
+  FOR i := 0 TO chain - 1 DO Add(Link, i) END;
+  IF shape < 5 THEN n := 1 + Below(4); FOR i := 1 TO n DO Add(Data, chain) END END;
+  IF Below(10) < 3 THEN Add(Stray, 20) END;
+  IF Below(10) = 0 THEN Add(Foreign, chain) END;
+  IF Below(2) = 0 THEN
+    FOR i := planned - 1 TO 1 BY -1 DO
+      k := Below(i + 1); n := plan[i]; plan[i] := plan[k]; plan[k] := n; n := place[i]; place[i] := place[k]; place[k] := n
+    END
+  END;
+  authority := ORD(shape = 5) + 2 * ORD(shape = 6); extra := ORD(Below(10) < 3);
+  flags := 8180H + code + 400H * ORD(Below(5) = 0) + 200H * ORD(Below(20) = 0);
+  Word(id); Word(flags); Word(1); Word(planned); Word(authority); Word(extra);
+  question := names[0]; loud := question; Shout(loud); PutName(loud); Word(type); Word(1);
+  FOR i := 0 TO planned - 1 DO
+    IF plan[i] = Link THEN Head(names[place[i]], CNAME, 1, at); PutName(names[place[i] + 1]); Fill(at)
+    ELSIF plan[i] = Data THEN Record(names[place[i]], type, 1)
+    ELSIF plan[i] = Stray THEN
+      CASE Below(3) OF 0: k := A | 1: k := TXT | 2: k := 46 END;
+      Record(names[20], k, 1)
+    ELSE Head(names[place[i]], type, 3, at); Noise(5); Fill(at)          (* another class *)
+    END
+  END;
+  FOR i := 1 TO authority DO IF shape = 5 THEN Record(base, SOA, 1) ELSE Record(base, NS, 1) END END;
+  IF extra = 1 THEN Head(root, 41, 1232, at) END
+END Message;
+END Maker.

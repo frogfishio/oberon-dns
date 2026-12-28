@@ -1,0 +1,141 @@
+MODULE Main;
+(* How long things take: the whole call, one try, the grace for the second family, and the share of each address in DNS.Dial. All
+   times are those of a clock that the test moves, so they are exact, on any computer and under any load. Net.UDP and Net.TCP are
+   scripted: no socket is opened, and whether an address takes a connection, refuses it or never answers is up to the test. *)
+IMPORT DNS, Dial := DNS.Dial, IP := Net.IP, TCP := Net.TCP, UDP := Net.UDP;
+
+CONST Host = "www.example.org"; First = "192.0.2.53"; Second = "192.0.2.54"; Port = 443;
+
+VAR settings: DNS.Settings; o: Dial.Options;
+
+(* Nothing has happened yet, and no server answers. *)
+PROCEDURE Fresh;
+BEGIN
+  TCP.Reset; UDP.Reset; DNS.Defaults(settings); settings.servers := First; Dial.Defaults(o); o.lookup.servers := First
+END Fresh;
+
+(* ---- Looking up ---- *)
+
+(* One lookup that must take at least so long, and at most a pause between two looks longer. *)
+PROCEDURE Takes(status: INTEGER; want: STRING; least, pause, sends: INTEGER);
+VAR found: DNS.Addresses; text: STRING; i: INTEGER;
+BEGIN
+  found.count := 77; ASSERT(DNS.LookupWith(Host, settings, found) = status);
+  IF status = DNS.Ok THEN FOR i := 0 TO found.count - 1 DO text := text + (IP.Format(found.items[i]) + " ") END ELSE ASSERT(found.count = 77) END;
+  ASSERT(text = want); ASSERT((TCP.now >= least) & (TCP.now <= least + pause)); ASSERT(UDP.sends = sends);
+  ASSERT((UDP.opened = 0) & (TCP.opened = 0))
+END Takes;
+
+(* Once one family has addresses, the other has the grace and no more. *)
+PROCEDURE Grace(type, grace: INTEGER; want: STRING);
+BEGIN
+  Fresh; UDP.Answer(First, type, 0, "192.0.2.1 2001:db8::1 "); settings.graceMillis := grace; Takes(DNS.Ok, want, grace, 0, 2)
+END Grace;
+
+PROCEDURE Lookups;
+BEGIN
+  Grace(DNS.A, DNS.DefaultGraceMillis, "192.0.2.1 "); Grace(DNS.AAAA, DNS.DefaultGraceMillis, "2001:db8::1 ");
+  Grace(DNS.A, 700, "192.0.2.1 "); Grace(DNS.AAAA, 1500, "2001:db8::1 "); Grace(DNS.A, 0, "192.0.2.1 ");
+  Fresh; UDP.Answer(First, DNS.A, 0, "192.0.2.1 "); UDP.Answer(First, DNS.AAAA, 300, "2001:db8::1 "); settings.graceMillis := 5000;
+  Takes(DNS.Ok, "192.0.2.1 2001:db8::1 ", 300, 10, 2);
+  (* No address, no hurry. *)
+  Fresh; UDP.Answer(First, DNS.A, 0, ""); UDP.Answer(First, DNS.AAAA, 700, "2001:db8::1 "); settings.graceMillis := 0;
+  Takes(DNS.Ok, "2001:db8::1 ", 700, 10, 2);
+
+  (* The whole call ends in time, and so does each try. *)
+  Fresh; settings.family := IP.IPv4; settings.millis := 400; settings.tryMillis := 5000; Takes(DNS.TimedOut, "", 400, 0, 1);
+  Fresh; settings.family := IP.IPv4; settings.millis := 400; settings.tryMillis := 100; Takes(DNS.TimedOut, "", 400, 0, 4);
+  Fresh; settings.family := IP.IPv4; Takes(DNS.TimedOut, "", DNS.DefaultMillis, 0, 5);
+  Fresh; settings.family := IP.IPv4; settings.servers := First + " " + Second; settings.tryMillis := 200;
+  UDP.Answer(Second, DNS.A, 0, "192.0.2.1 "); Takes(DNS.Ok, "192.0.2.1 ", 200, 0, 2);
+
+  (* An error is no silence: the next server is asked at once. *)
+  Fresh; settings.family := IP.IPv4; settings.servers := First + " " + Second; UDP.Refuse(First, 8182H, TRUE);
+  UDP.Answer(Second, DNS.A, 0, "192.0.2.1 "); Takes(DNS.Ok, "192.0.2.1 ", 0, 0, 2);
+  Fresh; settings.family := IP.IPv4; settings.servers := First + " " + Second; UDP.Refuse(First, 8185H, FALSE); UDP.Refuse(Second, 8182H, FALSE);
+  Takes(DNS.ServerFailure, "", 0, 0, 2);
+  (* An answer that was cut short, and a server that refuses the connection. *)
+  Fresh; settings.family := IP.IPv4; UDP.Refuse(First, 8380H, FALSE); TCP.Behave(First, TCP.Refuses, 0); Takes(DNS.Unreachable, "", 0, 0, 1);
+  Fresh; settings.family := IP.IPv4; UDP.Refuse(First, 8380H, FALSE); TCP.Behave(First, TCP.Fails, 0); Takes(DNS.Unreachable, "", 0, 0, 1);
+  (* The connection has as long as a try. *)
+  Fresh; settings.family := IP.IPv4; settings.millis := 900; settings.tryMillis := 300; UDP.Refuse(First, 8380H, FALSE); TCP.Behave(First, TCP.Hangs, 0);
+  Takes(DNS.TimedOut, "", 900, 0, 3); ASSERT(TCP.Tried() = "192.0.2.53 0-300 192.0.2.53 300-600 192.0.2.53 600-900 ")
+END Lookups;
+
+(* ---- Connecting ---- *)
+
+(* tried: each address that was tried, and from when to when. *)
+PROCEDURE Works(host, address: STRING; skipped: INTEGER; tried: STRING);
+VAR stream: TCP.Stream; got: Dial.Report;
+BEGIN
+  ASSERT(Dial.Connect(stream, host, Port, o, got) = Dial.Ok); ASSERT(IP.Format(got.address) = address);
+  ASSERT(got.loopback = Dial.IsLoopback(got.address)); ASSERT((got.skipped = skipped) & (got.lookup = DNS.Ok));
+  ASSERT(TCP.Tried() = tried); ASSERT(TCP.IsOpen(stream) & (TCP.opened = 1) & (UDP.opened = 0))
+END Works;
+
+PROCEDURE Fails(host: STRING; port, status, found, skipped: INTEGER; tried: STRING);
+VAR stream: TCP.Stream; got: Dial.Report;
+BEGIN
+  ASSERT(Dial.Connect(stream, host, port, o, got) = status); ASSERT((got.found = found) & (got.skipped = skipped));
+  ASSERT(TCP.Tried() = tried); ASSERT(~TCP.IsOpen(stream) & (TCP.opened = 0) & (UDP.opened = 0))
+END Fails;
+
+(* The name server gives these addresses, IPv4 first. *)
+PROCEDURE Named(addresses: STRING);
+BEGIN Fresh; UDP.Answer(First, 0, 0, addresses)
+END Named;
+
+PROCEDURE Connections;
+VAR stream: TCP.Stream; got: Dial.Report;
+BEGIN
+  Dial.Defaults(o); ASSERT((o.millis = 10000) & ~o.loopbackOnly & (o.lookup.servers = ""));
+  (* The next one is tried when one refuses, at once or later. *)
+  Named("127.0.0.1 ::1 "); TCP.Behave("127.0.0.1", TCP.Refuses, 0); TCP.Behave("::1", TCP.Takes, 0); Works(Host, "::1", 0, "127.0.0.1 0-0 ::1 0-0 ");
+  Named("127.0.0.1 192.0.2.1 "); TCP.Behave("127.0.0.1", TCP.Fails, 0); TCP.Behave("192.0.2.1", TCP.Takes, 30);
+  Works(Host, "192.0.2.1", 0, "127.0.0.1 0-0 192.0.2.1 0-30 ");
+  Named("192.0.2.1 127.0.0.1 "); TCP.Behave("192.0.2.1", TCP.Refuses, 40); TCP.Behave("127.0.0.1", TCP.Takes, 0);
+  Works(Host, "127.0.0.1", 0, "192.0.2.1 0-40 127.0.0.1 40-40 ");
+  Named("192.0.2.1 192.0.2.2 "); TCP.Behave("192.0.2.1", TCP.Refuses, 0); TCP.Behave("192.0.2.2", TCP.Refuses, 0);
+  Fails(Host, Port, Dial.NoConnection, 2, 0, "192.0.2.1 0-0 192.0.2.2 0-0 ");
+
+  (* Each has an equal share of what is left, but at least half a second. *)
+  Named("192.0.2.1 192.0.2.2 "); TCP.Behave("192.0.2.1", TCP.Hangs, 0); TCP.Behave("192.0.2.2", TCP.Takes, 0); o.millis := 4000;
+  Works(Host, "192.0.2.2", 0, "192.0.2.1 0-2000 192.0.2.2 2000-2000 ");
+  Named("192.0.2.1 192.0.2.2 "); TCP.Behave("192.0.2.1", TCP.Hangs, 0); TCP.Behave("192.0.2.2", TCP.Hangs, 0); o.millis := 2400;
+  Fails(Host, Port, Dial.TimedOut, 2, 0, "192.0.2.1 0-1200 192.0.2.2 1200-2400 ");
+  Named("192.0.2.1 192.0.2.2 192.0.2.3 "); TCP.Behave("192.0.2.1", TCP.Refuses, 0); TCP.Behave("192.0.2.2", TCP.Hangs, 0); TCP.Behave("192.0.2.3", TCP.Hangs, 0);
+  o.millis := 3000; Fails(Host, Port, Dial.TimedOut, 3, 0, "192.0.2.1 0-0 192.0.2.2 0-1500 192.0.2.3 1500-3000 ");
+  Named("192.0.2.1 192.0.2.2 192.0.2.3 "); TCP.Behave("192.0.2.1", TCP.Hangs, 0); TCP.Behave("192.0.2.2", TCP.Hangs, 0); TCP.Behave("192.0.2.3", TCP.Hangs, 0);
+  o.millis := 1200; Fails(Host, Port, Dial.TimedOut, 3, 0, "192.0.2.1 0-500 192.0.2.2 500-1000 192.0.2.3 1000-1200 ");
+  Named("192.0.2.1 "); TCP.Behave("192.0.2.1", TCP.Hangs, 0); o.millis := 1200; Fails(Host, Port, Dial.TimedOut, 1, 0, "192.0.2.1 0-1200 ");
+
+  (* Only this machine, if told so. 0.0.0.0 and :: are not counted, and what is left out has no share. *)
+  Named("0.0.0.0 "); TCP.Behave("0.0.0.0", TCP.Takes, 0); Works(Host, "0.0.0.0", 0, "0.0.0.0 0-0 ");
+  Named("192.0.2.1 127.0.0.2 127.0.0.1 "); o.loopbackOnly := TRUE; o.millis := 4000;
+  TCP.Behave("192.0.2.1", TCP.Takes, 0); TCP.Behave("127.0.0.2", TCP.Hangs, 0); TCP.Behave("127.0.0.1", TCP.Takes, 0);
+  Works(Host, "127.0.0.1", 1, "127.0.0.2 0-2000 127.0.0.1 2000-2000 ");
+  Named("0.0.0.0 :: "); o.loopbackOnly := TRUE; Fails(Host, Port, Dial.NotAllowed, 2, 2, "");
+
+  (* The lookup fails, or takes more than half of the time. *)
+  Fresh; UDP.Refuse(First, 8183H, FALSE); Fails(Host, Port, Dial.NoHost, 0, 0, "");
+  Fresh; UDP.Refuse(First, 8183H, FALSE); ASSERT(Dial.Connect(stream, Host, Port, o, got) = Dial.NoHost); ASSERT(got.lookup = DNS.NoName);
+  ASSERT(Dial.Describe(Dial.NoHost, got) = "The host name could not be looked up. The name does not exist.");
+  Fresh; o.lookup.tryMillis := 6000; ASSERT(Dial.Connect(stream, Host, Port, o, got) = Dial.NoHost);
+  ASSERT(got.lookup = DNS.TimedOut); ASSERT((TCP.now >= 5000) & (TCP.now <= 5001));
+
+  (* These need no server. *)
+  Fresh; TCP.Behave("127.0.0.1", TCP.Refuses, 0); TCP.Behave("::1", TCP.Takes, 0); Works("localhost", "::1", 0, "127.0.0.1 0-0 ::1 0-0 ");
+  Fresh; TCP.Behave("::1", TCP.Takes, 0); Works("[::1]", "::1", 0, "::1 0-0 "); ASSERT(UDP.sends = 0);
+  Fresh; Fails("192.0.2.300", Port, Dial.NoHost, 0, 0, ""); Fails("127.0.0.1", 0, Dial.InvalidRange, 0, 0, ""); Fails("127.0.0.1", 65536, Dial.InvalidRange, 0, 0, "");
+  ASSERT(Dial.Connect(stream, "192.0.2.300", Port, o, got) = Dial.NoHost); ASSERT(got.lookup = DNS.InvalidName);
+  (* An address does not even need a good list of servers. *)
+  Fresh; o.lookup.servers := "nobody"; TCP.Behave("127.0.0.1", TCP.Takes, 0); Works("127.0.0.1", "127.0.0.1", 0, "127.0.0.1 0-0 ");
+  Fresh; o.lookup.servers := "nobody"; ASSERT(Dial.Connect(stream, "localhost", Port, o, got) = Dial.NoHost); ASSERT(got.lookup = DNS.InvalidRange);
+  Fresh;
+  o.millis := -1; Fails("127.0.0.1", Port, Dial.InvalidRange, 0, 0, ""); o.millis := 0; Fails("127.0.0.1", Port, Dial.TimedOut, 1, 0, "")
+END Connections;
+
+PROCEDURE main(): INTEGER;
+BEGIN Lookups; Connections
+RETURN 0 END main;
+END Main.

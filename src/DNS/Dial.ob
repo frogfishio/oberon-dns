@@ -1,0 +1,144 @@
+(** From a host name to a TCP connection: look the name up, then try its addresses in turn until one takes
+   the connection, all under one deadline. Programs that only look names up do not need this module. *)
+MODULE DNS.Dial;
+IMPORT DNS, IO, IP := Net.IP, TCP := Net.TCP, X := DNS.Internal.Exchange;
+
+CONST
+  (** The stream is connected. *)
+  Ok* = 0;
+  (** The port or millis is not allowed. Nothing was asked and nothing was connected. *)
+  InvalidRange* = 1;
+  (** The lookup failed, and report.lookup says why. Nothing was connected. *)
+  NoHost* = 2;
+  (** loopbackOnly is set, and none of the addresses is on this machine. Nothing was connected. *)
+  NotAllowed* = 3;
+  (** No address took the connection. *)
+  NoConnection* = 4;
+  (** No address took the connection, and there was no time for more. A lookup that takes too long gives NoHost
+      instead. *)
+  TimedOut* = 5;
+  (** What Defaults puts into Options.millis: 10 seconds for the lookup and all attempts. *)
+  DefaultMillis* = 10000;
+  LeastMillis = 500;   (* LIMITS.md#time-for-one-address *)
+
+TYPE
+     (** How to connect. Call Defaults first, and then change what you need.
+         millis: the time for everything, the lookup and all attempts. loopbackOnly: pass over the addresses that
+         are not on this machine. lookup: the settings of the lookup, whose millis is cut down to half of this
+         millis. *)
+     Options* = RECORD
+       millis*: INTEGER;           (* for everything: the lookup and all attempts *)
+       loopbackOnly*: BOOLEAN;     (* pass over the addresses that are not on this machine *)
+       lookup*: DNS.Settings       (* lookup.millis is cut down to half of millis *)
+     END;
+
+     (** What happened, also after a failure.
+         address: after Ok, the one that took the connection. loopback: whether it is on this machine. lookup: the
+         status of DNS.LookupWith. found: how many addresses there were. skipped: how many of them loopbackOnly left
+         out. *)
+     Report* = RECORD
+       address*: IP.Address;       (* after Ok: the one that took the connection *)
+       loopback*: BOOLEAN;         (* and whether it is on this machine *)
+       lookup*: INTEGER;           (* the status of DNS.LookupWith *)
+       found*, skipped*: INTEGER   (* how many addresses there were, and how many loopbackOnly forbade *)
+     END;
+
+(** Set everything: 10 seconds, every address allowed, and the settings of DNS.Defaults for the lookup. *)
+PROCEDURE Defaults*(VAR options: Options);
+BEGIN options.millis := DefaultMillis; options.loopbackOnly := FALSE; DNS.Defaults(options.lookup)
+END Defaults;
+
+(** 127.0.0.0/8, ::1, and the first of them written as an IPv6 address. Not 0.0.0.0 and ::, although they
+   may lead to this machine too. *)
+PROCEDURE IsLoopback*(address: IP.Address): BOOLEAN;
+VAR o: IP.Octets; i: INTEGER; zero, mapped: BOOLEAN;
+BEGIN
+  IP.ToOctets(address, o); zero := TRUE;
+  FOR i := 0 TO 9 DO zero := zero & (o[i] = 0) END;   (* LIMITS.md#fixed-by-the-standard *)
+  mapped := zero & (o[10] = 255) & (o[11] = 255) & (o[12] = 127);
+  FOR i := 10 TO 14 DO zero := zero & (o[i] = 0) END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN (IP.Family(address) = IP.IPv4) & (o[0] = 127)
+     OR (IP.Family(address) = IP.IPv6) & (mapped OR zero & (o[15] = 1))
+END IsLoopback;
+
+(* One attempt. If it fails, stream is closed again. *)
+PROCEDURE Attempt(VAR stream: TCP.Stream; remote: IP.Endpoint; millis: INTEGER): BOOLEAN;
+VAR events: X.Events; code, ignored: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := X.Open(events);
+  IF ok THEN
+    code := TCP.Connect(stream, remote); ok := (code = IO.Ok) OR (code = IO.WouldBlock);
+    IF ok THEN
+      IF code = IO.WouldBlock THEN code := X.Finish(events, stream, millis) END;
+      ok := (code = IO.Ok) & (TCP.SetNoDelay(stream, TRUE) = IO.Ok);
+      IF ~ok THEN ignored := TCP.Close(stream) END
+    END;
+    X.Close(events)
+  END
+RETURN ok
+END Attempt;
+
+(** Connect stream, which must be closed, to port at the first address of host that takes the connection. An
+   address that does not answer may use its share of the time, or half a second if that is more. Another one
+   is tried only when connecting fails: once this gives Ok, nobody else is tried, so whatever you send goes to
+   one server only. Numeric addresses and localhost need no name server. Still, options.lookup must be valid for all of them
+   but a plain address such as 127.0.0.1.
+   After Ok the stream does not wait to fill packets, and you must close it. After any other status it is
+   closed. *)
+PROCEDURE Connect*(VAR stream: TCP.Stream; host: STRING; port: INTEGER; options: Options; VAR report: Report): INTEGER;
+VAR due: X.Moment; settings: DNS.Settings; found: DNS.Addresses; fresh: Report; remote: IP.Endpoint;
+    i, many, share, half, status: INTEGER;
+
+  PROCEDURE Allowed(address: IP.Address): BOOLEAN;
+  RETURN ~options.loopbackOnly OR IsLoopback(address)
+  END Allowed;
+
+BEGIN
+  report := fresh;
+  IF (port < 1) OR (port > 65535) OR ~X.InTime(options.millis) THEN status := InvalidRange   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE
+    X.SetDue(options.millis, due); settings := options.lookup; half := options.millis DIV 2 + 1;
+    IF settings.millis > half THEN settings.millis := half END;
+    IF IP.Parse(host, found.items[0]) THEN settings.servers := "" END;   (* they do not matter then *)
+    report.lookup := DNS.LookupWith(host, settings, found);
+    IF report.lookup # DNS.Ok THEN status := NoHost
+    ELSE
+      report.found := found.count; many := 0;
+      FOR i := 0 TO found.count - 1 DO INC(many, ORD(Allowed(found.items[i]))) END;
+      report.skipped := found.count - many; i := 0;
+      IF many = 0 THEN status := NotAllowed ELSE status := NoConnection END;
+      WHILE (status = NoConnection) & (i < found.count) DO
+        IF X.Passed(due) THEN status := TimedOut
+        ELSIF Allowed(found.items[i]) THEN
+          share := X.Left(due) DIV many; DEC(many);
+          IF share < LeastMillis THEN share := LeastMillis END;
+          IF share > X.Left(due) THEN share := X.Left(due) END;
+          ASSERT(IP.MakeEndpoint(found.items[i], port, remote));
+          IF Attempt(stream, remote, share) THEN
+            status := Ok; report.address := found.items[i]; report.loopback := IsLoopback(report.address)
+          END
+        END;
+        INC(i)
+      END;
+      IF (status = NoConnection) & X.Passed(due) THEN status := TimedOut END
+    END
+  END
+RETURN status
+END Connect;
+
+(** A short sentence in English that names the step that failed. *)
+PROCEDURE Describe*(status: INTEGER; report: Report): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "The connection stands."
+  | InvalidRange: text := "The port or the time is not allowed."
+  | NoHost: text := "The host name could not be looked up. " + DNS.Describe(report.lookup)
+  | NotAllowed: text := "The host has no address on this machine, and others are not allowed."
+  | NoConnection: text := "No address of the host took the connection."
+  | TimedOut: text := "No address of the host took the connection in time."
+  ELSE text := "Unknown status."
+  END
+RETURN text
+END Describe;
+END DNS.Dial.

@@ -1,0 +1,647 @@
+(** DNS messages in your own byte arrays: RFC 1035, with SRV from RFC 2782. No heap, no sockets. BuildQuery writes a
+    question, Follow judges a whole response, and Open and Next read it record by record. *)
+MODULE DNS.Message;
+IMPORT Bytes, S := DNS.Internal.Status;
+
+CONST
+  (** Done. *)
+  Ok* = S.Ok;
+  (** A range, a size, an id or a type is not allowed. *)
+  InvalidRange* = S.InvalidRange;
+  (** The text is not a name. at tells where the fault is. *)
+  InvalidName* = S.InvalidName;
+  (** The text has a byte above 127. *)
+  NotASCII* = S.NotASCII;
+  (** From Follow: the name does not exist. *)
+  NoName* = S.NoName;
+  (** From Follow: the name exists, but has no record of this type. *)
+  NoRecord* = S.NoRecord;
+  (** From Follow: the server gave an error, or only pointed to other servers. *)
+  ServerFailure* = S.ServerFailure;
+  (** The message is malformed. Nothing of it is to be believed. *)
+  Corrupt* = S.Corrupt;
+  (** From Follow: more than MaxAliases aliases. *)
+  AliasLoop* = S.AliasLoop;
+  (** Your array is too small. Nothing was written. *)
+  NoSpace* = S.NoSpace;
+  (** From Next: there are no more records. *)
+  Done* = S.Done;
+  (** The message does not answer this question. Ignore it, and keep waiting for the right one. *)
+  Mismatch* = S.Mismatch;
+  (** The answer was cut short to fit into UDP. Ask again over TCP. *)
+  Truncated* = S.Truncated;
+  (** From Follow: the name is an alias of final, and the message says no more about that. Ask for final. *)
+  Alias* = S.Alias;
+
+  (* Record types *)
+
+  (** A record type: an IPv4 address, 4 bytes. *)
+  A* = 1;
+  (** A record type: a name server of the domain, in target. *)
+  NS* = 2;
+  (** A record type: the name that this one is an alias of, in target. *)
+  CNAME* = 5;
+  (** A record type: the start of a zone. In an answer without records it means that there are none. *)
+  SOA* = 6;
+  (** A record type: the name of an address, in target. *)
+  PTR* = 12;
+  (** A record type: a mail server, in target, with a priority. *)
+  MX* = 15;
+  (** A record type: pieces of text, each with its length before it. *)
+  TXT* = 16;
+  (** A record type: an IPv6 address, 16 bytes. *)
+  AAAA* = 28;
+  (** A record type: a server for one service, in target, with priority, weight and port. *)
+  SRV* = 33;
+
+  (** The only class that this library asks for. *)
+  Internet* = 1;
+  (** A section of a message, in Record.section: the records that answer the question. *)
+  Answer* = 1;
+  (** A section of a message: who is responsible for the name. *)
+  Authority* = 2;
+  (** A section of a message: what may be useful as well. Nothing in it answers the question. *)
+  Additional* = 3;
+
+  (* Limits *)
+
+  (** The most bytes in a message. *)
+  MaxMessage* = 65535;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most bytes that BuildQuery writes. *)
+  MaxQuery* = 271;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most bytes in a name as it travels. *)
+  MaxName* = 255;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most bytes in one part of a name. *)
+  MaxLabel* = 63;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most bytes that FormatName writes: every byte of the longest name written as \DDD. *)
+  MaxText* = 1003;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most aliases that Follow follows, one behind the other. *)
+  MaxAliases* = 16;   (* LIMITS.md#aliases *)
+  Head = 12;   (* LIMITS.md#fixed-by-the-standard *)
+  MinRecord = 11;   (* LIMITS.md#fixed-by-the-standard *)
+  MaxJumps = 127;   (* LIMITS.md#fixed-by-the-standard *)
+  Reach = 16384;    (* The places that a pointer can lead to. LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+     (** A name as it travels: length-prefixed labels up to the empty one, without compression. *)
+     Name* = RECORD size: INTEGER; data: ARRAY MaxName OF BYTE END;
+
+     (** What is asked: an id that nobody can predict, a record type and a name. *)
+     Question* = RECORD id*, type*: INTEGER; name*: Name END;
+
+     (** One record, as Next has read it. section, type, class and ttl, in seconds, are numbers from the message,
+         data is the place of the content in the message, and owner is the name that the record belongs to.
+         target is set for CNAME, NS, PTR, MX and SRV; priority for MX and SRV; weight and port for SRV. For a class
+         other than Internet none of these four is set. *)
+     Record* = RECORD
+       section*, type*, class*, ttl*: INTEGER;
+       data*: Bytes.Range;                 (* where the content stands in the message *)
+       owner*: Name;
+       target*: Name;                      (* CNAME, NS, PTR, MX, SRV *)
+       priority*, weight*, port*: INTEGER  (* MX has only a priority; SRV has all three *)
+     END;
+
+     (* A place between two records, and what the head of the message says. *)
+     Place = RECORD
+       at, size, section, code: INTEGER;
+       left: ARRAY 4 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+       authoritative: BOOLEAN
+     END;
+
+     (* Where the two names of a record stand. *)
+     Spots = RECORD owner, target: INTEGER END;
+
+     (* What has been learnt of the names that pointers lead to. Any number of names may end in a pointer to the same place, and the name
+        there may lead on over 126 more, so each of them is read once and not again for every name that ends in it. Of the name at
+        place p, notes[p] is the size, or 0 as long as nothing is known, notes[Reach + p] the number of pointers in it,
+        and notes[2 * Reach + p] what the last search said of it: see SameAt.
+        An array with one byte stands for no notes. *)
+     Notes = ARRAY 3 * Reach OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+
+     (** The place in a message. Open sets it, and Next and NextAnswer move it on. It takes 50 KB, with what NextAnswer learns
+         of the message. *)
+     Reader* = RECORD
+       place: Place; type: INTEGER;    (* asked for *)
+       sought: Name; notes: Notes      (* the final of the last NextAnswer *)
+     END;
+     None = ARRAY 1 OF BYTE;
+
+(* ---- Names ---- *)
+
+PROCEDURE Lower(c: INTEGER): INTEGER;
+BEGIN
+  IF (c >= 65) & (c <= 90) THEN INC(c, 32) END
+RETURN c
+END Lower;
+
+PROCEDURE IsDigit(c: INTEGER): BOOLEAN;
+RETURN (c >= 48) & (c <= 57)
+END IsDigit;
+
+(** Whether two names are the same. DNS does not tell upper from lower case. *)
+PROCEDURE SameName*(a, b: Name): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < a.size) & (i < b.size) & (Lower(a.data[i]) = Lower(b.data[i])) DO INC(i) END
+RETURN (i = a.size) & (i = b.size)
+END SameName;
+
+PROCEDURE Add(VAR name: Name; c: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := name.size < MaxName;
+  IF ok THEN name.data[name.size] := c; INC(name.size) END
+RETURN ok
+END Add;
+
+(** Read a name written as usual, such as www.example.org. A final dot changes nothing, and a dot alone
+   is the root. \. is a dot inside a label, and \DDD the byte with that decimal value.
+   InvalidName: an empty name or label, a blank or control character, a wrong escape, a label above 63
+   bytes or a name above 255. NotASCII: a byte above 127. at is the offset of the fault in text, or -1. *)
+PROCEDURE ParseName*(text: ARRAY OF BYTE; part: Bytes.Range; VAR name: Name; VAR at: INTEGER): INTEGER;
+VAR result: Name; i, stop, start, label, c, n, status: INTEGER; literal: BOOLEAN;
+BEGIN
+  status := Ok; at := -1;
+  IF ~Bytes.ValidRange(LEN(text), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    i := part.start; stop := i + part.count; start := i; label := 0; result.size := 1;
+    IF part.count = 0 THEN status := InvalidName; at := i
+    ELSIF (part.count = 1) & (text[i] = 46) THEN INC(i)
+    END;
+    WHILE (status = Ok) & (i < stop) DO
+      start := i; c := text[i]; INC(i); literal := FALSE;
+      IF c > 127 THEN status := NotASCII   (* LIMITS.md#fixed-by-the-standard *)
+      ELSIF (c <= 32) OR (c = 127) THEN status := InvalidName   (* LIMITS.md#fixed-by-the-standard *)
+      ELSIF c = 92 THEN
+        literal := TRUE;
+        IF i = stop THEN status := InvalidName
+        ELSIF IsDigit(text[i]) THEN
+          n := 0;
+          WHILE (i < stop) & (i - start <= 3) & IsDigit(text[i]) DO n := n * 10 + text[i] - 48; INC(i) END;   (* LIMITS.md#fixed-by-the-standard *)
+          IF (i - start # 4) OR (n > 255) THEN status := InvalidName ELSE c := n END   (* LIMITS.md#fixed-by-the-standard *)
+        ELSIF text[i] > 127 THEN status := NotASCII
+        ELSIF (text[i] <= 32) OR (text[i] = 127) THEN status := InvalidName
+        ELSE c := text[i]; INC(i)
+        END
+      END;
+      IF status = Ok THEN
+        IF (c = 46) & ~literal THEN
+          (* The label ends. Its length goes before it, and room is made for the next length. *)
+          n := result.size - label - 1;
+          IF n = 0 THEN status := InvalidName
+          ELSE
+            result.data[label] := n; label := result.size;
+            IF ~Add(result, 0) THEN status := InvalidName END
+          END
+        ELSIF (result.size - label > MaxLabel) OR ~Add(result, c) THEN status := InvalidName
+        END
+      END;
+      IF status # Ok THEN at := start END
+    END;
+    IF (status = Ok) & (result.size - label > 1) THEN
+      result.data[label] := result.size - label - 1;
+      IF ~Add(result, 0) THEN status := InvalidName; at := start END
+    END;
+    IF status = Ok THEN name := result END
+  END
+RETURN status
+END ParseName;
+
+(** Write a name the way ParseName reads it, without a final dot. The root becomes a dot. The result is
+   printable ASCII whatever the name holds. MaxText bytes are always enough. *)
+PROCEDURE FormatName*(name: Name; VAR text: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR buffer: ARRAY MaxText OF BYTE; at, label, n, c, status: INTEGER;
+
+  PROCEDURE Put(c: INTEGER);
+  BEGIN buffer[n] := c; INC(n)
+  END Put;
+
+BEGIN
+  at := 0; n := 0;
+  IF name.size <= 1 THEN Put(46)
+  ELSE
+    WHILE name.data[at] > 0 DO
+      IF n > 0 THEN Put(46) END;
+      label := name.data[at]; INC(at);
+      WHILE label > 0 DO
+        c := name.data[at]; INC(at); DEC(label);
+        IF (c = 46) OR (c = 92) THEN Put(92); Put(c)
+        ELSIF (c <= 32) OR (c >= 127) THEN
+          Put(92); Put(48 + c DIV 100); Put(48 + c DIV 10 MOD 10); Put(48 + c MOD 10)
+        ELSE Put(c)
+        END
+      END
+    END
+  END;
+  IF n > LEN(text) THEN status := NoSpace
+  ELSE status := Ok; used := n; ASSERT(Bytes.Copy(buffer, 0, n, text, 0))
+  END
+RETURN status
+END FormatName;
+
+(** Whether name is suffix or lies below it, as www.example.org lies below org. *)
+PROCEDURE EndsIn*(name, suffix: Name): BOOLEAN;
+VAR at, i: INTEGER;
+BEGIN
+  at := 0; i := 0;
+  WHILE (name.size - at > suffix.size) & (name.data[at] > 0) DO INC(at, name.data[at] + 1) END;
+  IF name.size - at = suffix.size THEN
+    WHILE (i < suffix.size) & (Lower(name.data[at + i]) = Lower(suffix.data[i])) DO INC(i) END
+  END
+RETURN (i > 0) & (i = suffix.size)
+END EndsIn;
+
+(* ---- Queries ---- *)
+
+PROCEDURE Word(wire: ARRAY OF BYTE; at: INTEGER): INTEGER;
+RETURN wire[at] * 256 + wire[at + 1]
+END Word;
+
+PROCEDURE PutWord(VAR wire: ARRAY OF BYTE; at, value: INTEGER);
+BEGIN wire[at] := value DIV 256; wire[at + 1] := value MOD 256
+END PutWord;
+
+(** Write the query for one question. It asks the server to follow the name through the whole of DNS.
+   MaxQuery bytes are always enough. The id must be one that nobody can predict. *)
+PROCEDURE BuildQuery*(question: Question; VAR wire: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status, size, i: INTEGER;
+BEGIN
+  size := Head + question.name.size + 4; status := Ok;
+  IF (question.id < 0) OR (question.id > 65535) OR (question.type < 1) OR (question.type > 65535)   (* LIMITS.md#fixed-by-the-standard *)
+     OR (question.name.size = 0) THEN status := InvalidRange
+  ELSIF LEN(wire) < size THEN status := NoSpace
+  ELSE
+    FOR i := 0 TO Head - 1 DO wire[i] := 0 END;
+    PutWord(wire, 0, question.id); wire[2] := 1; wire[5] := 1;   (* recursion desired; one question *)
+    ASSERT(Bytes.Copy(question.name.data, 0, question.name.size, wire, Head));
+    PutWord(wire, size - 4, question.type); PutWord(wire, size - 2, Internet); used := size
+  END
+RETURN status
+END BuildQuery;
+
+(* ---- Responses ---- *)
+
+(* Judge the name at wire[at] and move at past it. This is the only place that says whether a name is sound: a pointer must
+   lead to before the piece that holds it, there are never more of them than a name can have labels, and every byte lies before size.
+   With notes, whatever is known already is not read again. *)
+PROCEDURE PassName(wire: ARRAY OF BYTE; size: INTEGER; VAR at: INTEGER; VAR notes: ARRAY OF BYTE): BOOLEAN;
+VAR here, piece, after, total, jumps, first, before, late, n, to: INTEGER; ok, ended: BOOLEAN;
+
+  (* The name is sound. Note the pieces of it that pointers led to. A name that is read later may have less room than this one, so
+     only what ends before this name begins is noted: everything from the piece after pointer number late on. *)
+  PROCEDURE Learn(here, before: INTEGER);
+  VAR done, n: INTEGER;
+  BEGIN
+    done := 1;
+    WHILE (here >= 0) & (notes[here] = 0) DO
+      IF done > late THEN notes[here] := total - before; notes[Reach + here] := jumps - done END;
+      n := wire[here];
+      WHILE (n > 0) & (n <= MaxLabel) DO INC(before, n + 1); INC(here, n + 1); n := wire[here] END;
+      IF n = 0 THEN here := -1 ELSE here := (n - 192) * 256 + wire[here + 1]; INC(done) END   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  END Learn;
+
+BEGIN
+  here := at; piece := at; after := -1; total := 0; jumps := 0; first := -1; before := 0; late := 0; ok := TRUE; ended := FALSE;
+  WHILE ok & ~ended DO
+    IF here >= size THEN ok := FALSE
+    ELSE
+      n := wire[here];
+      IF n >= 192 THEN   (* LIMITS.md#fixed-by-the-standard *)
+        ok := here + 1 < size;
+        IF ok THEN
+          to := (n - 192) * 256 + wire[here + 1];
+          IF after < 0 THEN after := here + 2; first := to; before := total
+          ELSIF here + 2 > at THEN late := jumps   (* LIMITS.md#fixed-by-the-standard *)
+          END;
+          INC(jumps); ok := to < piece; here := to; piece := to;
+          IF ok & (LEN(notes) > 1) THEN
+            IF notes[to] > 0 THEN INC(total, notes[to]); INC(jumps, notes[Reach + to]); ended := TRUE END
+          END;
+          ok := ok & (jumps <= MaxJumps) & (total <= MaxName)
+        END
+      ELSIF n > MaxLabel THEN ok := FALSE   (* reserved kinds of label *)
+      ELSE
+        INC(total, n + 1); ok := (here + n < size) & (total <= MaxName); INC(here, n + 1); ended := n = 0;
+        IF ended & (after >= 0) & (here > at) THEN late := jumps END
+      END
+    END
+  END;
+  IF ok THEN
+    IF after < 0 THEN at := here
+    ELSE
+      IF LEN(notes) > 1 THEN Learn(first, before) END;
+      at := after
+    END
+  END
+RETURN ok
+END PassName;
+
+(* Write out a name that PassName has found sound. *)
+PROCEDURE CopyName(wire: ARRAY OF BYTE; at: INTEGER; VAR name: Name);
+VAR n, i, size: INTEGER; ended: BOOLEAN;
+BEGIN
+  size := 0; ended := FALSE;
+  WHILE ~ended DO
+    n := wire[at];
+    IF n > MaxLabel THEN at := (n - 192) * 256 + wire[at + 1]   (* LIMITS.md#fixed-by-the-standard *)
+    ELSE
+      FOR i := 0 TO n DO name.data[size + i] := wire[at + i] END;
+      INC(size, n + 1); INC(at, n + 1); ended := n = 0
+    END
+  END;
+  name.size := size
+END CopyName;
+
+(* Whether the name at wire[at], which PassName has found sound, is this one. The case of letters makes no difference.
+   With notes, all that is compared under one number of a search, 1 to 127, must be compared with the same name. What a pointer leads to
+   can only be the end of name that has the same size, so one answer for each place is enough: 2 * search if they
+   are the same, and one more if not. *)
+PROCEDURE SameAt(wire: ARRAY OF BYTE; at: INTEGER; name: Name; search: INTEGER; VAR notes: ARRAY OF BYTE): BOOLEAN;
+VAR k, n, i, to, first, last, verdict: INTEGER; same, ended: BOOLEAN;
+BEGIN
+  k := 0; first := -1; last := -1; same := TRUE; ended := FALSE;
+  WHILE same & ~ended DO
+    n := wire[at];
+    IF n > MaxLabel THEN
+      to := (n - 192) * 256 + wire[at + 1]; same := to < at; at := to;   (* LIMITS.md#fixed-by-the-standard *)
+      IF same & (LEN(notes) > 1) THEN
+        verdict := notes[2 * Reach + at];
+        IF (notes[at] > 0) & (k + notes[at] # name.size) THEN same := FALSE
+        ELSIF verdict = 2 * search THEN ended := TRUE
+        ELSIF verdict = 2 * search + 1 THEN same := FALSE
+        ELSE last := at; IF first < 0 THEN first := at END
+        END
+      END
+    ELSE
+      same := k + n < name.size; i := 0;
+      WHILE same & (i <= n) DO same := Lower(wire[at + i]) = Lower(name.data[k + i]); INC(i) END;
+      INC(k, n + 1); INC(at, n + 1); ended := n = 0
+    END
+  END;
+  (* What holds for the whole holds for each place on the way to the last. *)
+  WHILE first >= 0 DO
+    IF notes[first] > 0 THEN notes[2 * Reach + first] := 2 * search + ORD(~same) END;
+    IF first = last THEN first := -1
+    ELSE
+      WHILE wire[first] <= MaxLabel DO INC(first, wire[first] + 1) END;
+      first := (wire[first] - 192) * 256 + wire[first + 1]   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  END
+RETURN same
+END SameAt;
+
+(** Start on wire[0 .. used), a message that may answer the question.
+   Mismatch: it does not. It is no response, or its id or question differ. Ignore it and keep waiting.
+   Truncated: it does, but the server had to cut it short. Ask again over TCP.
+   Corrupt: it does, but it cannot be true to its own record counts.
+   Only Ok makes the reader usable. Give Next the same bytes.
+   Some servers report an error with the head of a message alone, without the question. That is Ok too, with the error in
+   ResponseCode and no records, unless it says that the name does not exist: that is believed only beside the question. *)
+PROCEDURE Open*(VAR reader: Reader; wire: ARRAY OF BYTE; used: INTEGER; question: Question): INTEGER;
+VAR p: Place; none: None; at, flags, status: INTEGER;
+
+  PROCEDURE Begin;
+  VAR fresh: Reader;
+  BEGIN fresh.place := p; fresh.type := question.type; reader := fresh
+  END Begin;
+
+BEGIN
+  at := Head;
+  IF (used < 0) OR (used > LEN(wire)) OR (used > MaxMessage) THEN status := InvalidRange
+  ELSIF used < Head THEN status := Mismatch
+  ELSE
+    flags := Word(wire, 2); p.size := used; p.section := Answer; p.code := flags MOD 16; p.authoritative := ODD(flags DIV 1024);
+    (* The top bit marks a response, and the four bits after it the kind of query. *)
+    IF (Word(wire, 0) # question.id) OR (flags DIV 2048 # 16) THEN status := Mismatch
+    ELSIF (used = Head) & (Word(wire, 4) + Word(wire, 6) + Word(wire, 8) + Word(wire, 10) = 0) & (p.code # 0) & (p.code # 3) THEN
+      (* Whoever can send this could send a whole answer as well. It only makes us ask the next server. *)
+      p.at := at; status := Ok
+    ELSIF (Word(wire, 4) # 1) OR ~PassName(wire, used, at, none) OR (at + 4 > used) THEN status := Mismatch
+    ELSIF (Word(wire, at) # question.type) OR (Word(wire, at + 2) # Internet)
+          OR ~SameAt(wire, Head, question.name, 0, none) THEN status := Mismatch
+    ELSIF ODD(flags DIV 512) THEN status := Truncated
+    ELSE
+      p.at := at + 4;
+      p.left[Answer] := Word(wire, 6); p.left[Authority] := Word(wire, 8); p.left[Additional] := Word(wire, 10);
+      IF (p.left[Answer] + p.left[Authority] + p.left[Additional]) * MinRecord > used - p.at THEN status := Corrupt
+      ELSE status := Ok
+      END
+    END
+  END;
+  IF status = Ok THEN Begin END
+RETURN status
+END Open;
+
+(** What the server says of the question: 0 no error, 2 failure, 3 no such name, 5 refused. *)
+PROCEDURE ResponseCode*(reader: Reader): INTEGER;
+RETURN reader.place.code
+END ResponseCode;
+
+PROCEDURE IsText(wire: ARRAY OF BYTE; part: Bytes.Range): BOOLEAN;
+VAR at, stop: INTEGER;
+BEGIN
+  at := part.start; stop := at + part.count;
+  WHILE at < stop DO INC(at, wire[at] + 1) END
+RETURN (part.count > 0) & (at = stop)
+END IsText;
+
+(* The content of the known types must fit them exactly. target becomes the place of the name in it. *)
+PROCEDURE ReadContent(wire: ARRAY OF BYTE; VAR r: Record; VAR target: INTEGER; VAR notes: ARRAY OF BYTE): BOOLEAN;
+VAR at, stop: INTEGER; ok, named: BOOLEAN;
+BEGIN
+  at := r.data.start; stop := at + r.data.count; ok := TRUE; named := FALSE;
+  IF r.type = A THEN ok := r.data.count = 4
+  ELSIF r.type = AAAA THEN ok := r.data.count = 16
+  ELSIF r.type = TXT THEN ok := IsText(wire, r.data)
+  ELSIF r.type = SOA THEN
+    ok := PassName(wire, stop, at, notes) & PassName(wire, stop, at, notes) & (stop - at = 20)
+  ELSIF (r.type = CNAME) OR (r.type = NS) OR (r.type = PTR) THEN named := TRUE
+  ELSIF r.type = MX THEN
+    ok := r.data.count >= 3; named := ok;   (* LIMITS.md#fixed-by-the-standard *)
+    IF ok THEN r.priority := Word(wire, at); INC(at, 2) END
+  ELSIF r.type = SRV THEN
+    ok := r.data.count >= 7; named := ok;   (* LIMITS.md#fixed-by-the-standard *)
+    IF ok THEN
+      r.priority := Word(wire, at); r.weight := Word(wire, at + 2); r.port := Word(wire, at + 4); INC(at, 6)
+    END
+  END;
+  IF named THEN target := at; ok := PassName(wire, stop, at, notes) & (at = stop) END
+RETURN ok
+END ReadContent;
+
+(* What stands in every record behind the owner, which ends at at. *)
+PROCEDURE ReadHead(wire: ARRAY OF BYTE; size, at: INTEGER; VAR r: Record): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := at + 10 <= size;
+  IF ok THEN
+    r.type := Word(wire, at); r.class := Word(wire, at + 2); r.ttl := Word(wire, at + 4) * 65536 + Word(wire, at + 6);
+    IF r.ttl >= 80000000H THEN r.ttl := 0 END;   (* RFC 2181, section 8 *)   (* LIMITS.md#fixed-by-the-standard *)
+    r.data.count := Word(wire, at + 8); r.data.start := at + 10; ok := r.data.count <= size - r.data.start
+  END
+RETURN ok
+END ReadHead;
+
+(* The next record, as Next gives it, but with the places of its names instead of the names. *)
+PROCEDURE ReadRecord(VAR p: Place; wire: ARRAY OF BYTE; VAR r: Record; VAR spots: Spots; VAR notes: ARRAY OF BYTE): INTEGER;
+VAR at, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  WHILE (p.section >= Answer) & (p.section <= Additional) & (p.left[p.section] = 0) DO INC(p.section) END;
+  IF p.size > LEN(wire) THEN status := InvalidRange
+  ELSIF (p.section < Answer) OR (p.section > Additional) THEN status := Done
+  ELSE
+    at := p.at; spots.owner := at; spots.target := -1; r.section := p.section;
+    ok := PassName(wire, p.size, at, notes) & ReadHead(wire, p.size, at, r);
+    IF ok & (r.class = Internet) THEN ok := ReadContent(wire, r, spots.target, notes) END;
+    IF ok THEN p.at := r.data.start + r.data.count; DEC(p.left[p.section]); status := Ok
+    ELSE status := Corrupt   (* The place stays, so the next call says the same. *)
+    END
+  END
+RETURN status
+END ReadRecord;
+
+(* Pass over the next record of the answer section and read only what every record has. The owner's name and the content are not
+   judged, and pointers not followed, so this costs no more than the bytes of the record. FALSE: there is no
+   record, or the message ends within it. *)
+PROCEDURE PassRecord(VAR p: Place; wire: ARRAY OF BYTE; VAR r: Record): BOOLEAN;
+VAR at: INTEGER; ok: BOOLEAN;
+BEGIN
+  at := p.at; ok := (p.section = Answer) & (p.left[Answer] > 0);
+  IF ok THEN
+    WHILE (at < p.size) & (wire[at] > 0) & (wire[at] <= MaxLabel) DO INC(at, wire[at] + 1) END;
+    ok := at < p.size;
+    IF ok THEN INC(at, 1 + ORD(wire[at] > 0)); ok := ReadHead(wire, p.size, at, r) END;
+    IF ok THEN p.at := r.data.start + r.data.count; DEC(p.left[Answer]) END
+  END
+RETURN ok
+END PassRecord;
+
+(** The next record: Ok, Done after the last one, or Corrupt, which then stays. Only Ok changes record.
+   Types that this module does not know pass through, with only their place in data. *)
+PROCEDURE Next*(VAR reader: Reader; wire: ARRAY OF BYTE; VAR record: Record): INTEGER;
+VAR r: Record; spots: Spots; none: None; status: INTEGER;
+BEGIN
+  status := ReadRecord(reader.place, wire, r, spots, none);
+  IF status = Ok THEN
+    CopyName(wire, spots.owner, r.owner);
+    IF spots.target >= 0 THEN CopyName(wire, spots.target, r.target) END;
+    record := r
+  END
+RETURN status
+END Next;
+
+(** The next of the records that Follow has found: those among the answers that have the type asked for and class Internet, and that
+   belong to final. Ok, Done after the last one, or Corrupt. Only Ok changes record.
+   Use it after Follow gave Ok, with a reader from Open and the final name that Follow gave. The records between are passed
+   over without a look at their content, which Follow has checked. *)
+PROCEDURE NextAnswer*(VAR reader: Reader; wire: ARRAY OF BYTE; final: Name; VAR record: Record): INTEGER;
+VAR ahead: Place; r: Record; status, at, i: INTEGER; found: BOOLEAN;
+BEGIN
+  status := Ok; found := FALSE;
+  IF reader.place.size > LEN(wire) THEN status := InvalidRange
+  ELSIF ~SameName(final, reader.sought) THEN   (* What was noted holds for another name. *)
+    i := 0; WHILE i < Reach DO reader.notes[2 * Reach + i] := 0; INC(i) END;   (* LIMITS.md#fixed-by-the-standard *)
+    reader.sought := final
+  END;
+  WHILE (status = Ok) & ~found DO
+    ahead := reader.place; at := ahead.at;
+    IF (ahead.section # Answer) OR (ahead.left[Answer] = 0) THEN status := Done
+    ELSIF ~PassRecord(ahead, wire, r) THEN status := Corrupt
+    ELSIF (r.type = reader.type) & (r.class = Internet) THEN
+      IF ~PassName(wire, ahead.size, at, reader.notes) THEN status := Corrupt
+      ELSE found := SameAt(wire, reader.place.at, final, 1, reader.notes)
+      END
+    END;
+    IF found THEN status := Next(reader, wire, record) ELSIF status = Ok THEN reader.place := ahead END
+  END
+RETURN status
+END NextAnswer;
+
+(** Copy the content of a record that Next has read from wire. Names in an SOA may be compressed, and then
+   mean nothing outside their message, so they are written out. Other types copy as they are. Names in
+   CNAME, NS, PTR, MX and SRV stand ready in target. MaxMessage bytes are always enough. *)
+PROCEDURE CopyContent*(wire: ARRAY OF BYTE; record: Record; VAR data: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR first, second: Name; none: None; at, stop, names, other, status: INTEGER;
+BEGIN
+  status := Ok; at := record.data.start; stop := at + record.data.count; names := 0;
+  IF ~Bytes.ValidRange(LEN(wire), at, record.data.count) THEN status := InvalidRange
+  ELSIF (record.type = SOA) & (record.class = Internet) THEN
+    IF ~PassName(wire, stop, at, none) THEN status := Corrupt
+    ELSE
+      other := at;
+      IF ~PassName(wire, stop, at, none) OR (stop - at # 20) THEN status := Corrupt
+      ELSE
+        CopyName(wire, record.data.start, first); CopyName(wire, other, second); names := first.size + second.size
+      END
+    END
+  END;
+  IF (status = Ok) & (names + stop - at > LEN(data)) THEN status := NoSpace END;
+  IF status = Ok THEN
+    ASSERT(Bytes.Copy(first.data, 0, first.size, data, 0));
+    ASSERT(Bytes.Copy(second.data, 0, second.size, data, first.size));
+    ASSERT(Bytes.Copy(wire, at, stop - at, data, names)); used := names + stop - at
+  END
+RETURN status
+END CopyContent;
+
+(** Judge a whole response. Start with final as the name in the question and aliases as 0.
+   Ok: the answer section has records of the type asked for, and their owner is final.
+   Alias: it only says that the name is an alias of final. Ask for final next, with the same aliases.
+   NoName, NoRecord: the name does not exist, or it has no record of this type.
+   ServerFailure: the server gave an error, or only pointed to other servers.
+   AliasLoop: more than MaxAliases aliases, over all calls. Mismatch, Truncated and Corrupt as in Open.
+   InvalidRange: aliases is below 0, or used is not a size that wire can hold.
+   Only Ok and Alias change final and aliases.
+   The work is bounded by the size of the message, however its names and aliases are laid out. *)
+PROCEDURE Follow*(wire: ARRAY OF BYTE; used: INTEGER; question: Question;
+                  VAR final: Name; VAR aliases: INTEGER): INTEGER;
+VAR reader: Reader; p: Place; r: Record; spots: Spots; name: Name;
+    status, step, hops, search, owner, next: INTEGER; found, moved, delegated, ends: BOOLEAN;
+BEGIN
+  delegated := FALSE; ends := FALSE;
+  IF aliases < 0 THEN status := InvalidRange ELSE status := Open(reader, wire, used, question) END;
+  IF status = Ok THEN
+    (* Nothing is believed before everything has been read. *)
+    p := reader.place;
+    REPEAT
+      step := ReadRecord(p, wire, r, spots, reader.notes);
+      IF (step = Ok) & (r.section = Authority) & (r.class = Internet) THEN
+        IF r.type = NS THEN delegated := TRUE ELSIF r.type = SOA THEN ends := TRUE END
+      END
+    UNTIL step # Ok;
+    IF step = Corrupt THEN status := Corrupt
+    ELSIF reader.place.code = 3 THEN status := NoName
+    ELSIF reader.place.code # 0 THEN status := ServerFailure
+    END
+  END;
+  IF status = Ok THEN
+    name := question.name; hops := aliases; search := 0;
+    REPEAT
+      (* One pass for every alias, since the records may stand in any order. Each costs no more than the bytes of the
+         answers and of the names that pointers lead to: every one of these is compared once. *)
+      p := reader.place; found := FALSE; moved := FALSE; INC(search); owner := p.at;
+      WHILE ~found & PassRecord(p, wire, r) DO
+        IF (r.class = Internet) & ((r.type = question.type) OR (r.type = CNAME) & ~moved) THEN
+          IF SameAt(wire, owner, name, search, reader.notes) THEN
+            IF r.type = question.type THEN found := TRUE ELSE next := r.data.start; moved := TRUE END
+          END
+        END;
+        owner := p.at
+      END;
+      IF ~found & moved THEN CopyName(wire, next, name); INC(hops) END
+    UNTIL found OR ~moved OR (hops > MaxAliases);
+    (* RFC 2308, section 2.2: an SOA record means that there is nothing. Name servers alone mean that
+       this server does not know, unless it speaks for the name itself. *)
+    IF found THEN final := name; aliases := hops
+    ELSIF hops > MaxAliases THEN status := AliasLoop
+    ELSIF ends THEN status := NoRecord
+    ELSIF hops > aliases THEN status := Alias; final := name; aliases := hops
+    ELSIF delegated & ~reader.place.authoritative THEN status := ServerFailure
+    ELSE status := NoRecord
+    END
+  END
+RETURN status
+END Follow;
+END DNS.Message.

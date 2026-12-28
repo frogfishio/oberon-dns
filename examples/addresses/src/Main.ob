@@ -1,0 +1,20 @@
+MODULE Main;
+(* Print the addresses of a host: the first argument, or else localhost, which needs no network. *)
+IMPORT DNS, IO, IO.Console, IP := Net.IP, Process;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR host: STRING; addresses: DNS.Addresses; status, i: INTEGER;
+BEGIN
+  IF Process.Argument(0, host) # Process.Ok THEN host := "localhost" END;
+  status := DNS.Lookup(host, addresses);
+  IF status = DNS.Ok THEN
+    FOR i := 0 TO addresses.count - 1 DO Say(IP.Format(addresses.items[i])) END
+  ELSE Say(host + ": " + DNS.Describe(status))
+  END
+RETURN ORD(status # DNS.Ok)
+END main;
+END Main.

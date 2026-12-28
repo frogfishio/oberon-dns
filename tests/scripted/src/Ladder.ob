@@ -1,0 +1,66 @@
+MODULE Ladder;
+(* What the worst message costs. *)
+IMPORT Bytes, M := DNS.Message, Time;
+
+VAR wire: ARRAY 65535 OF BYTE; used: INTEGER; q: M.Question;
+
+PROCEDURE Put(b: INTEGER);
+BEGIN wire[used] := b; INC(used)
+END Put;
+
+PROCEDURE Put16(w: INTEGER);
+BEGIN Put(w DIV 256); Put(w MOD 256)
+END Put16;
+
+(* A response to "a", type A, id 1234H. *)
+PROCEDURE Start;
+VAR part: Bytes.Range; at: INTEGER;
+BEGIN
+  part.start := 0; part.count := 1; ASSERT(M.ParseName("a"::bytes, part, q.name, at) = M.Ok); q.id := 1234H; q.type := M.A;
+  used := 0; Put16(1234H); Put16(8180H); Put16(1); Put16(0); Put16(0); Put16(0); Put(1); Put(97); Put(0); Put16(1); Put16(1)
+END Start;
+
+PROCEDURE Head(type, size: INTEGER);
+BEGIN Put16(type); Put16(1); Put16(0); Put16(60); Put16(size)
+END Head;
+
+(* The most work that 65535 bytes can ask for. A ladder is a name that has a pointer after each of its 124 labels. Thousands of
+   records use one, as owner and as target. The names of the aliases have ladders of their own: they are as long as the first
+   one and differ from it only in the last label. The aliases stand backwards, so that each is found only in the last records.
+   Follow must look at each ladder once, and once more for each alias, but not for every record.
+   M.steps counts the steps of all loops in DNS.Message. It exists only in the copy that tests/run.sh makes. The number is the same on every
+   computer. most is how many steps Follow may take, in hundredths of a step for each byte of the message. *)
+PROCEDURE Hostile*(aliases, most: INTEGER);
+VAR tops: ARRAY 17 OF INTEGER; i, count, hops, steps, least: INTEGER; final: M.Name; clock: Time.Clock; begun: Time.Instant; spent: Time.Duration;
+
+  PROCEDURE Climb(letter: INTEGER): INTEGER;
+  VAR rung, below: INTEGER;
+  BEGIN
+    below := used; Put(1); Put(letter); Put(0);
+    FOR rung := 1 TO 124 DO Put(1); Put(97); Put16(0C000H + below); below := used - 4 END
+  RETURN below
+  END Climb;
+
+  PROCEDURE Owner(i: INTEGER);
+  BEGIN IF i = 0 THEN Put16(0C00CH) ELSE Put16(0C000H + tops[i]) END
+  END Owner;
+
+BEGIN
+  Start; Put16(0C00CH); Head(999, 17 * 499); FOR i := 0 TO 16 DO tops[i] := Climb(98 + i) END; count := 1;
+  WHILE used < 65535 - 14 * (aliases + 1) - 16 DO Put16(0C000H + tops[0]); Head(M.CNAME, 2); Put16(0C000H + tops[0]); INC(count) END;
+  Owner(aliases); Head(M.A, 4); Put16(0); Put16(0); INC(count);
+  FOR i := aliases - 1 TO 0 BY -1 DO Owner(i); Head(M.CNAME, 2); Owner(i + 1); INC(count) END;
+  ASSERT((used > 65500) & (used <= 65535)); wire[6] := count DIV 256; wire[7] := count MOD 256;
+  steps := M.steps; final := q.name; hops := 0; ASSERT(M.Follow(wire, used, q, final, hops) = M.Ok); ASSERT(hops = aliases);
+  steps := M.steps - steps; ASSERT(steps > count);   (* the counter is there *)
+  ASSERT(steps * 100 < used * most);   (* the work does not grow with the records times the pointers *)
+  (* README.md names 10 ms, and 50 in a debug build. This only finds what is slower by far, since a computer may be slow or busy. *)
+  least := 1000000000000;
+  FOR i := 1 TO 3 DO
+    final := q.name; hops := 0; Time.Now(clock, begun); ASSERT(M.Follow(wire, used, q, final, hops) = M.Ok); ASSERT(Time.Since(clock, begun, spent));
+    IF Time.InNanoseconds(spent) < least THEN least := Time.InNanoseconds(spent) END
+  END;
+  ASSERT(least < 5000000000)
+END Hostile;
+
+END Ladder.

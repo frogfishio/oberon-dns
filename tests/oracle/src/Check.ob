@@ -1,0 +1,127 @@
+MODULE Check;
+(* One number for everything that DNS.Message says about a message, which must be the one of Oracle: for whole
+   messages, for every shorter piece of each, and for each with bytes changed by chance. *)
+IMPORT O := Oracle, K := Maker, Bytes, M := DNS.Message;
+
+CONST Changes = 100;
+
+VAR sum: INTEGER;
+
+PROCEDURE Add(n: INTEGER);
+BEGIN sum := (sum * 16777619 + n + 1) MOD 4294967296
+END Add;
+
+PROCEDURE AddBytes(data: ARRAY OF BYTE; start, count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  Add(count);
+  FOR i := start TO start + count - 1 DO Add(data[i]) END
+END AddBytes;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+BEGIN IF c >= 97 THEN DEC(c, 87) ELSE DEC(c, 48) END
+RETURN c
+END Digit;
+
+PROCEDURE Hex(text: ARRAY OF BYTE; VAR data: ARRAY OF BYTE): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(text) DIV 2 - 1 DO data[i] := Digit(text[2 * i]) * 16 + Digit(text[2 * i + 1]) END
+RETURN LEN(text) DIV 2
+END Hex;
+
+PROCEDURE NameOf(question: O.Name; VAR name: M.Name);
+VAR text: ARRAY M.MaxText OF BYTE; part: Bytes.Range; at, n, used, b: INTEGER;
+BEGIN
+  (* Build the text form with nothing but escapes: \DDD for each byte and a dot after each label. *)
+  at := 0; used := 0;
+  WHILE question.bytes[at] > 0 DO
+    FOR n := at + 1 TO at + question.bytes[at] DO
+      b := question.bytes[n]; text[used] := 92; text[used + 1] := 48 + b DIV 100;
+      text[used + 2] := 48 + b DIV 10 MOD 10; text[used + 3] := 48 + b MOD 10; INC(used, 4)
+    END;
+    text[used] := 46; INC(used); INC(at, question.bytes[at] + 1)
+  END;
+  IF used = 0 THEN text[0] := 46; used := 1 END;
+  part.start := 0; part.count := used; ASSERT((M.ParseName(text, part, name, at) = M.Ok) & (at = -1))
+END NameOf;
+
+PROCEDURE AddName(name: M.Name);
+VAR text: ARRAY M.MaxText OF BYTE; back: M.Name; part: Bytes.Range; q: M.Question; at, n: INTEGER;
+    wire: ARRAY M.MaxQuery OF BYTE;
+BEGIN
+  (* A name shows its bytes only in a query. On the way, see that its text leads back to it. *)
+  part.start := 0; ASSERT(M.FormatName(name, text, part.count) = M.Ok);
+  ASSERT(M.ParseName(text, part, back, at) = M.Ok); ASSERT(M.SameName(name, back));
+  q.name := back; q.type := 1; ASSERT(M.BuildQuery(q, wire, n) = M.Ok); AddBytes(wire, 12, n - 16)
+END AddName;
+
+PROCEDURE Judge(wire: ARRAY OF BYTE; used: INTEGER; q: M.Question);
+VAR reader: M.Reader; r: M.Record; final: M.Name; content: ARRAY 600 OF BYTE; status, hops, n: INTEGER;
+BEGIN
+  status := M.Open(reader, wire, used, q); Add(status);
+  IF status = M.Ok THEN
+    status := M.Next(reader, wire, r);
+    WHILE status = M.Ok DO
+      Add(r.section); Add(r.type); Add(r.class); Add(r.ttl); Add(r.data.start); Add(r.data.count);
+      AddName(r.owner);
+      IF (r.class = M.Internet) & ((r.type = M.CNAME) OR (r.type = M.NS) OR (r.type = M.PTR)
+         OR (r.type = M.MX) OR (r.type = M.SRV)) THEN
+        AddName(r.target);
+        IF (r.type = M.MX) OR (r.type = M.SRV) THEN Add(r.priority) END;
+        IF r.type = M.SRV THEN Add(r.weight); Add(r.port) END
+      ELSE Add(0)
+      END;
+      IF r.type = M.SOA THEN
+        ASSERT(M.CopyContent(wire, r, content, n) = M.Ok); AddBytes(content, 0, n)
+      END;
+      status := M.Next(reader, wire, r)
+    END;
+    ASSERT(M.Next(reader, wire, r) = status); Add(status); Add(M.ResponseCode(reader))
+  END;
+  final := q.name; hops := 0; status := M.Follow(wire, used, q, final, hops); Add(status); Add(hops);
+  IF (status = M.Ok) OR (status = M.Alias) THEN AddName(final) ELSE ASSERT(M.SameName(final, q.name)) END
+END Judge;
+
+PROCEDURE Compare(wire: ARRAY OF BYTE; used: INTEGER; q: M.Question);
+BEGIN
+  sum := 7; Judge(wire, used, q);
+  O.Start; O.Judge(wire, used, K.id, K.type, K.question); ASSERT(sum = O.sum)
+END Compare;
+
+(* The last message of Maker. *)
+PROCEDURE Message*;
+VAR copy: K.Wire; spice: ARRAY 11 OF INTEGER; q: M.Question; n, i, k, at, times: INTEGER;
+BEGIN
+  q.id := K.id; q.type := K.type; NameOf(K.question, q.name); Compare(K.wire, K.used, q);
+  FOR n := 0 TO K.used - 1 DO Compare(K.wire, n, q) END;
+  (* The head alone, with each response code, and now and then with a flag or a count that does not fit. *)
+  FOR n := 0 TO 15 DO
+    copy := K.wire; copy[2] := 128; copy[3] := n;
+    FOR i := 4 TO 11 DO copy[i] := 0 END;
+    IF K.Below(3) = 0 THEN at := 2 + K.Below(10); copy[at] := K.Below(256) END;
+    Compare(copy, 12, q)
+  END;
+  spice[1] := 1; spice[2] := 3; spice[3] := 12; spice[4] := 28; spice[5] := 63; spice[6] := 64;
+  spice[7] := 128; spice[8] := 191; spice[9] := 192; spice[10] := 255;
+  FOR i := 1 TO Changes DO
+    copy := K.wire; times := K.Below(3);
+    FOR k := 0 TO times DO
+      at := 2 + K.Below(K.used - 2); n := K.Below(256 + 44);
+      IF n >= 256 THEN n := spice[(n - 256) MOD 11] END;
+      copy[at] := n
+    END;
+    Compare(copy, K.used, q)
+  END
+END Message;
+
+(* The query for text is this one, written out by hand: twelve bytes of head, the name, the type and the class Internet. *)
+PROCEDURE Query*(id, type: INTEGER; text, hex: ARRAY OF BYTE);
+VAR want, wire: ARRAY 300 OF BYTE; part: Bytes.Range; q: M.Question; at, n, used, i: INTEGER;
+BEGIN
+  part.count := LEN(text); q.id := id; q.type := type;
+  ASSERT(M.ParseName(text, part, q.name, at) = M.Ok); n := Hex(hex, want);
+  ASSERT(M.BuildQuery(q, wire, used) = M.Ok); ASSERT(used = n);
+  FOR i := 0 TO n - 1 DO ASSERT(wire[i] = want[i]) END
+END Query;
+END Check.

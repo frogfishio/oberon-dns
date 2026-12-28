@@ -1,0 +1,197 @@
+MODULE Main;
+(* The resolver over a scripted Net.UDP and a scripted random source: what loopback cannot show, such as
+   datagrams from other addresses, refusals of the system, and its own files. No socket is opened. tests/run.sh
+   lets the library read the files hosts and resolv.conf in the current folder instead of those in /etc,
+   and fail at the end of a file with the name broken. *)
+IMPORT DNS, Entropy := Crypto.Internal.Entropy, Files := IO.Files, Hosts := DNS.Hosts, Directories := IO.Directories, IO, IP := Net.IP, Ladder, Text, Time, UDP := Net.UDP;
+
+VAR settings: DNS.Settings; found: DNS.Addresses;
+
+PROCEDURE Ends(status: INTEGER; want: STRING);
+BEGIN
+  found.count := 77; ASSERT(DNS.LookupWith("www.example.org", settings, found) = status);
+  IF status = DNS.Ok THEN ASSERT((found.count = 1) & (IP.Format(found.items[0]) = want))
+  ELSE ASSERT(found.count = 77)
+  END;
+  ASSERT(UDP.closes = UDP.binds)
+END Ends;
+
+PROCEDURE Shown(found: DNS.Addresses): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO found.count - 1 DO text := text + (IP.Format(found.items[i]) + " ") END
+RETURN text
+END Shown;
+
+(* ---- What needs no server ---- *)
+
+PROCEDURE Local;
+VAR found: DNS.Addresses; got: DNS.Answer; s: DNS.Settings; address: IP.Address; long: STRING; i: INTEGER;
+
+  PROCEDURE Finds(host, want: STRING);
+  BEGIN ASSERT(DNS.Lookup(host, found) = DNS.Ok); ASSERT(Shown(found) = want); ASSERT(found.complete)
+  END Finds;
+
+  PROCEDURE Fails(host: STRING; status: INTEGER);
+  BEGIN found.count := 77; ASSERT(DNS.Lookup(host, found) = status); ASSERT(found.count = 77)
+  END Fails;
+
+  PROCEDURE Setting(s: DNS.Settings; status: INTEGER);
+  BEGIN ASSERT(DNS.LookupWith("localhost", s, found) = status)
+  END Setting;
+
+BEGIN
+  Finds("192.0.2.7", "192.0.2.7 "); Finds("2001:DB8::7", "2001:db8::7 "); Finds("[::1]", "::1 ");
+  Finds("localhost", "127.0.0.1 ::1 "); Finds("LOCALHOST.", "127.0.0.1 ::1 "); Finds("a.b.localhost", "127.0.0.1 ::1 ");
+  Fails("", DNS.InvalidName); Fails(".", DNS.InvalidName); Fails("192.0.2.300", DNS.InvalidName);
+  Fails("1", DNS.InvalidName); Fails("192.0.2.1.", DNS.InvalidName); Fails("[192.0.2.1]", DNS.InvalidName);
+  Fails("fe80::1%en0", DNS.InvalidName); Fails("a b", DNS.InvalidName); Fails("a..invalid", DNS.InvalidName);
+  Fails("a/b.invalid", DNS.InvalidName); Fails("a\\.b.invalid", DNS.InvalidName); Fails("x.invalid:80", DNS.InvalidName);
+  Fails("m\u{fc}nchen.invalid", DNS.NotASCII); Fails("a_b-1.invalid", DNS.NoName); Fails("x.Onion.", DNS.NoName);
+  Fails("printer.local", DNS.LocalOnly); Fails("local", DNS.LocalOnly);
+  ASSERT(Text.Repeat("a", 2000, long)); Fails(long, DNS.InvalidName); Fails(long + ".invalid", DNS.InvalidName);
+
+  DNS.Defaults(s); ASSERT((s.servers = "") & (s.family = 0) & (s.millis = 10000) & (s.tryMillis = 2000) & (s.graceMillis = 250));
+  s.graceMillis := -1; Setting(s, DNS.InvalidRange); s.graceMillis := Time.MaxWaitMillis + 1; Setting(s, DNS.InvalidRange); s.graceMillis := 0;
+  s.family := IP.IPv6; Setting(s, DNS.Ok); ASSERT(Shown(found) = "::1 ");
+  ASSERT(DNS.LookupWith("192.0.2.1", s, found) = DNS.NoRecord); s.family := 5; Setting(s, DNS.InvalidRange); s.family := 0;
+  s.millis := -1; Setting(s, DNS.InvalidRange); s.millis := Time.MaxWaitMillis + 1; Setting(s, DNS.InvalidRange);
+  s.millis := Time.MaxWaitMillis; Setting(s, DNS.Ok); s.tryMillis := -1; Setting(s, DNS.InvalidRange); s.tryMillis := 1;
+  s.servers := "192.0.2.1 example.org"; Setting(s, DNS.InvalidRange); s.servers := "192.0.2.1:0"; Setting(s, DNS.InvalidRange);
+  s.servers := " "; Setting(s, DNS.InvalidRange); s.servers := "2001:db8::1 [2001:db8::1]:54 192.0.2.1:54"; Setting(s, DNS.Ok);
+  s.servers := ""; FOR i := 1 TO 8 DO s.servers := s.servers + "192.0.2.1 " END; Setting(s, DNS.Ok);
+  s.servers := s.servers + "192.0.2.1"; Setting(s, DNS.InvalidRange);
+
+  ASSERT(DNS.Query("localhost", DNS.A, got) = DNS.Ok); ASSERT(IP.Format(got.records[0].address) = "127.0.0.1");
+  ASSERT(DNS.Query("x.localhost", DNS.AAAA, got) = DNS.Ok); ASSERT(IP.Format(got.records[0].address) = "::1");
+  ASSERT((got.count = 1) & (got.name = "x.localhost")); ASSERT(DNS.Query("localhost", DNS.MX, got) = DNS.NoRecord);
+  ASSERT(got.count = 1); ASSERT(DNS.Query("x.invalid", DNS.A, got) = DNS.NoName);
+  ASSERT(DNS.Query("_http._tcp.local", DNS.PTR, got) = DNS.LocalOnly); ASSERT(DNS.Query("", DNS.A, got) = DNS.InvalidName);
+  ASSERT(DNS.Query("192.0.2.1", DNS.PTR, got) = DNS.InvalidName);
+  ASSERT(DNS.Query("localhost", 0, got) = DNS.InvalidRange); ASSERT(DNS.Query("localhost", 41, got) = DNS.InvalidRange);
+  ASSERT(DNS.Query("localhost", 255, got) = DNS.InvalidRange); ASSERT(DNS.Query("localhost", 65536, got) = DNS.InvalidRange);
+  ASSERT(DNS.Query("localhost", 256, got) = DNS.NoRecord); ASSERT(DNS.Query("localhost", 127, got) = DNS.NoRecord);
+
+  ASSERT(IP.Parse("2001:db8::a1", address));   (* the form of RFC 3596, section 2.5 *)
+  ASSERT(DNS.ReverseName(address) = "1.a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa");
+  FOR i := DNS.Ok TO 22 DO ASSERT(DNS.Describe(i) # DNS.Describe(-1)) END
+END Local;
+
+(* In place of the files of the system. An empty content stands for a file that is missing. *)
+PROCEDURE Pretend(hosts, servers: BYTES);
+
+  PROCEDURE Put(path: STRING; content: BYTES);
+  VAR report: Files.Report; why: INTEGER;
+  BEGIN
+    IF LEN(content) > 0 THEN ASSERT(Files.Replace(path, content, report) = IO.Ok)
+    ELSE ASSERT((Files.Remove(path, why) = IO.Ok) OR (why = Files.Missing))
+    END
+  END Put;
+
+BEGIN Put("hosts", hosts); Put("resolv.conf", servers)
+END Pretend;
+
+(* /etc/hosts comes before the network, but only for lookups that leave the servers to the system. *)
+PROCEDURE System;
+VAR s: DNS.Settings; found: DNS.Addresses; answer: DNS.Answer; many: STRING; i, n, why: INTEGER;
+    large: Files.File; report: Files.Report; block: ARRAY 65536 OF BYTE;
+
+  PROCEDURE Case(host: STRING; family, status: INTEGER; want: STRING; sends: INTEGER);
+  BEGIN
+    UDP.Reset; UDP.Queue("192.0.2.53:53", 1); s.family := family; found.count := 77;
+    ASSERT(DNS.LookupWith(host, s, found) = status); ASSERT(UDP.sends = sends);
+    IF status = DNS.Ok THEN ASSERT(Shown(found) = want); ASSERT(found.complete) ELSE ASSERT(found.count = 77) END
+  END Case;
+
+BEGIN
+  DNS.Defaults(s); s.millis := 300; s.tryMillis := 300;
+  Pretend(BYTES("2001:db8::5 both nas.local x.invalid\n192.0.2.5 Both\n192.0.2.6 four\n192.0.2.7 localhost\nfe80::1%lo0 zone\n192.0.2.300 typo\n"::bytes),
+                BYTES("nameserver 192.0.2.53\n"::bytes));
+  Case("both", 0, DNS.Ok, "2001:db8::5 192.0.2.5 ", 0); Case("BOTH.", IP.IPv4, DNS.Ok, "192.0.2.5 ", 0);
+  Case("both", IP.IPv6, DNS.Ok, "2001:db8::5 ", 0); Case("four", 0, DNS.Ok, "192.0.2.6 ", 0);
+  Case("four", IP.IPv6, DNS.NoRecord, "", 0);          (* it stands there, so nobody else is asked *)
+  Case("zone", 0, DNS.NoRecord, "", 0); Case("typo", IP.IPv4, DNS.NoRecord, "", 0);   (* also with an address of no use *)
+  Case("nas.local", 0, DNS.Ok, "2001:db8::5 ", 0); Case("x.invalid", 0, DNS.Ok, "2001:db8::5 ", 0);
+  Case("localhost", 0, DNS.Ok, "127.0.0.1 ::1 ", 0);   (* whatever the file says *)
+  Case("other.example", IP.IPv4, DNS.Ok, "192.0.2.1 ", 1); ASSERT(IP.FormatEndpoint(UDP.server) = "192.0.2.53:53");
+  UDP.Reset; ASSERT(DNS.Lookup("both", found) = DNS.Ok); ASSERT((found.count = 2) & (UDP.sends = 0));
+
+  (* No time: what needs no server is still known, and nothing is sent. *)
+  s.millis := 0; Case("other.example", IP.IPv4, DNS.TimedOut, "", 0); Case("four", IP.IPv4, DNS.Ok, "192.0.2.6 ", 0);
+  Case("localhost", IP.IPv4, DNS.Ok, "127.0.0.1 ", 0); s.millis := 300; s.tryMillis := 0;
+  Case("other.example", IP.IPv4, DNS.TimedOut, "", 0); ASSERT(DNS.QueryWith("a.example", DNS.MX, s, answer) = DNS.TimedOut);
+  ASSERT(UDP.binds = 0); s.tryMillis := 300;
+
+  (* Whoever names servers gets their answer, and Query is about DNS alone. *)
+  s.servers := "192.0.2.53"; Pretend(BYTES("192.0.2.6 four\n"::bytes), BYTES("nameserver 192.0.2.53\n"::bytes));
+  Case("four", IP.IPv4, DNS.Ok, "192.0.2.1 ", 1); s.servers := ""; UDP.Reset; UDP.Queue("192.0.2.53:53", 1);
+  ASSERT(DNS.QueryWith("four", DNS.A, s, answer) = DNS.Ok); ASSERT(IP.Format(answer.records[0].address) = "192.0.2.1");
+
+  FOR i := 1 TO 128 DO many := many + ("192.0.2.1 many\n") END; Pretend(Text.Encode(many), BYTES(""::bytes));
+  UDP.Reset; s.family := 0; ASSERT(DNS.LookupWith("many", s, found) = DNS.Ok); ASSERT(found.count = 128);
+  Case("other.example", 0, DNS.NoServers, "", 0);
+  Pretend(Text.Encode(many + "192.0.2.2 many\n"), BYTES(""::bytes)); Case("many", 0, DNS.TooLarge, "", 0);
+  Pretend(BYTES(""::bytes), BYTES("nameserver 192.0.2.53\n"::bytes)); Case("four", IP.IPv4, DNS.Ok, "192.0.2.1 ", 1);
+
+  (* The last line of a large file blocks a name: no server hears of it. *)
+  Pretend(BYTES("192.0.2.6 four\n"::bytes), BYTES("nameserver 192.0.2.53\n"::bytes)); ASSERT(Files.OpenAppend(large, "hosts") = IO.Ok);
+  FOR i := 0 TO LEN(block) - 1 DO IF i MOD 32 = 31 THEN block[i] := 10 ELSE block[i] := 35 + i MOD 32 END END;
+  FOR i := 1 TO 200 DO ASSERT(Files.WriteAll(large, block, n) = IO.Ok) END;
+  block := "\n0.0.0.0 ads.example tracker.example"::bytes; ASSERT((Files.WriteSome(large, block, 0, 36, n) = IO.Ok) & (n = 36));
+  ASSERT(Files.Close(large) = IO.Ok); s.millis := 10000; Case("tracker.example", IP.IPv4, DNS.Ok, "0.0.0.0 ", 0);
+  Case("tracker.example", IP.IPv6, DNS.NoRecord, "", 0); Case("other.example", IP.IPv4, DNS.Ok, "192.0.2.1 ", 1);
+  s.millis := 300;
+
+  (* What cannot be read may block the name too, so nobody is asked. Whoever names servers, asks DNS alone, or
+     needs no server is not concerned. *)
+  Pretend(BYTES(""::bytes), BYTES("nameserver 192.0.2.53\n"::bytes)); ASSERT(Directories.Create("hosts", why) = IO.Ok);
+  Case("other.example", IP.IPv4, DNS.HostsUnreadable, "", 0); Case("other.example", 0, DNS.HostsUnreadable, "", 0);
+  ASSERT(Text.Contains(DNS.Describe(DNS.HostsUnreadable), "/etc/hosts"));
+  Case("localhost", IP.IPv4, DNS.Ok, "127.0.0.1 ", 0); Case("192.0.2.9", IP.IPv4, DNS.Ok, "192.0.2.9 ", 0);
+  s.servers := "192.0.2.53"; Case("other.example", IP.IPv4, DNS.Ok, "192.0.2.1 ", 1); s.servers := "";
+  UDP.Reset; UDP.Queue("192.0.2.53:53", 1); ASSERT(DNS.QueryWith("four", DNS.A, s, answer) = DNS.Ok);
+  ASSERT(Directories.Remove("hosts", why) = IO.Ok);
+
+  (* The same when reading fails after the line with the name. *)
+  ASSERT(Files.WriteText("broken", "192.0.2.6 four\n", report) = IO.Ok); found.count := 77;
+  ASSERT(Hosts.Find("broken", "four", 0, found.items, found.count) = DNS.HostsUnreadable); ASSERT(found.count = 0);
+  ASSERT(Files.Remove("broken", why) = IO.Ok); Pretend(BYTES(""::bytes), BYTES(""::bytes))
+END System;
+
+PROCEDURE main(): INTEGER;
+VAR answer: DNS.Answer;
+BEGIN
+  Ladder.Hostile(0, 50); Ladder.Hostile(16, 850); System; DNS.Defaults(settings); settings.family := IP.IPv4; settings.servers := "192.0.2.53"; settings.millis := 300;
+  (* Another address, another port, both, and the same bytes as an IPv6 address: none of them counts. *)
+  UDP.Reset; UDP.Queue("192.0.2.54:53", 66); UDP.Queue("192.0.2.53:54", 66); UDP.Queue("198.51.100.53:5353", 66);
+  UDP.Queue("[c000:235::]:53", 66); UDP.Queue("192.0.2.53:53", 1);
+  Ends(DNS.Ok, "192.0.2.1"); ASSERT(IP.FormatEndpoint(UDP.server) = "192.0.2.53:53"); ASSERT(UDP.sends = 1);
+  UDP.Reset; UDP.Queue("192.0.2.54:53", 66); Ends(DNS.TimedOut, "");
+
+  UDP.Reset; UDP.Flood; Ends(DNS.TimedOut, "");
+
+  (* A send that has to wait is repeated whole. *)
+  UDP.Reset; UDP.Stall(3); UDP.Queue("192.0.2.53:53", 1); Ends(DNS.Ok, "192.0.2.1"); ASSERT(UDP.sends = 4);
+  UDP.Reset; UDP.Stall(1000000); Ends(DNS.TimedOut, "");
+
+  (* What fails at once is not tried again, but the next server is. *)
+  settings.servers := "192.0.2.53 192.0.2.52";
+  UDP.Reset; UDP.Refuse(0, IO.Failed, 0); Ends(DNS.Unreachable, ""); ASSERT((UDP.sends = 2) & (UDP.binds = 2));
+  UDP.Reset; UDP.Refuse(0, 0, IO.Failed); Ends(DNS.Unreachable, ""); ASSERT(UDP.sends = 2);
+  UDP.Reset; UDP.Refuse(IO.Failed, 0, 0); found.count := 77;
+  ASSERT(DNS.LookupWith("www.example.org", settings, found) = DNS.Failed);
+  ASSERT((UDP.binds = 2) & (UDP.sends = 0) & (found.count = 77));
+
+  (* Without random numbers nothing is sent. *)
+  UDP.Reset; UDP.Queue("192.0.2.53:53", 1); Entropy.Break(TRUE); Ends(DNS.NoRandom, "");
+  ASSERT((UDP.binds = 0) & (UDP.sends = 0)); answer.count := 5;
+  ASSERT(DNS.QueryWith("example.org", DNS.MX, settings, answer) = DNS.NoRandom); ASSERT(answer.count = 5);
+  ASSERT((UDP.sends = 0) & (Entropy.calls = 2)); Entropy.Break(FALSE); UDP.Reset;
+
+  (* localhost, addresses and names that are not for DNS need neither. *)
+  Local; ASSERT((UDP.binds = 0) & (Entropy.calls = 0));
+  ASSERT(DNS.Lookup("localhost", found) = DNS.Ok); ASSERT(DNS.Lookup("192.0.2.1", found) = DNS.Ok);
+  ASSERT(DNS.LookupWith("a.localhost", settings, found) = DNS.Ok); ASSERT(DNS.Lookup("a.invalid", found) = DNS.NoName);
+  ASSERT(DNS.Lookup("a.local", found) = DNS.LocalOnly); ASSERT((UDP.binds = 0) & (Entropy.calls = 0))
+RETURN 0 END main;
+END Main.

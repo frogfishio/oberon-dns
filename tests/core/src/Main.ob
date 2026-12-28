@@ -1,0 +1,383 @@
+MODULE Main;
+(* DNS.Message by hand: every limit from both sides, hostile messages, and outputs that must not change. *)
+IMPORT Bytes, M := DNS.Message;
+
+VAR wire: ARRAY 65536 OF BYTE; used: INTEGER;   (* the message under construction *)
+    q: M.Question;
+
+PROCEDURE Name(text: ARRAY OF BYTE; VAR name: M.Name): INTEGER;
+VAR part: Bytes.Range; at: INTEGER;
+BEGIN part.start := 0; part.count := LEN(text)
+RETURN M.ParseName(text, part, name, at)
+END Name;
+
+(* ---- Names ---- *)
+
+(* The name parses, and comes back as shown. *)
+PROCEDURE Good(text, shown: ARRAY OF BYTE);
+VAR name, again: M.Name; out: ARRAY M.MaxText OF BYTE; n, i, at: INTEGER; part: Bytes.Range;
+BEGIN
+  ASSERT(Name(text, name) = M.Ok); ASSERT(M.FormatName(name, out, n) = M.Ok); ASSERT(n = LEN(shown));
+  FOR i := 0 TO n - 1 DO ASSERT(out[i] = shown[i]) END;
+  part.start := 0; part.count := n; ASSERT(M.ParseName(out, part, again, at) = M.Ok); ASSERT(M.SameName(name, again))
+END Good;
+
+PROCEDURE Bad(text: ARRAY OF BYTE; status, fault: INTEGER);
+VAR name, before: M.Name; part: Bytes.Range; at: INTEGER;
+BEGIN
+  ASSERT(Name("kept"::bytes, name) = M.Ok); before := name; part.start := 0; part.count := LEN(text);
+  ASSERT(M.ParseName(text, part, name, at) = status); ASSERT(at = fault); ASSERT(M.SameName(name, before))
+END Bad;
+
+(* count letters, with a dot after every size of them *)
+PROCEDURE Long(count, size: INTEGER; VAR name: M.Name; VAR at: INTEGER): INTEGER;
+VAR text: ARRAY 600 OF BYTE; part: Bytes.Range; i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO
+    IF i MOD (size + 1) = size THEN text[i] := 46 ELSE text[i] := 97 + i MOD 26 END
+  END;
+  part.start := 0; part.count := count
+RETURN M.ParseName(text, part, name, at)
+END Long;
+
+PROCEDURE Names;
+VAR name, other: M.Name; out: ARRAY M.MaxText OF BYTE; small: ARRAY 5 OF BYTE; text: ARRAY 1100 OF BYTE;
+    part: Bytes.Range; i, n, at: INTEGER;
+BEGIN
+  Good("www.example.org"::bytes, "www.example.org"::bytes); Good("Example.ORG."::bytes, "Example.ORG"::bytes);
+  Good("."::bytes, "."::bytes); Good("a"::bytes, "a"::bytes); Good("_sip._tcp.x-y"::bytes, "_sip._tcp.x-y"::bytes);
+  Good("a\\.b.c"::bytes, "a\\.b.c"::bytes); Good("\\065\\046\\000\\255"::bytes, "A\\.\\000\\255"::bytes);
+  Good("a\\\\b"::bytes, "a\\\\b"::bytes); Good("\\a\\-"::bytes, "a-"::bytes);
+  Bad(""::bytes, M.InvalidName, 0); Bad(".a"::bytes, M.InvalidName, 0); Bad("a..b"::bytes, M.InvalidName, 2);
+  Bad("a.."::bytes, M.InvalidName, 2); Bad(".."::bytes, M.InvalidName, 0); Bad("a b"::bytes, M.InvalidName, 1);
+  Bad("a\0"::bytes, M.InvalidName, 1); Bad("a\u{7f}"::bytes, M.InvalidName, 1); Bad("a\n"::bytes, M.InvalidName, 1);
+  Bad("a\\"::bytes, M.InvalidName, 1); Bad("a\\25"::bytes, M.InvalidName, 1); Bad("a\\256"::bytes, M.InvalidName, 1);
+  Bad("a\\1x2"::bytes, M.InvalidName, 1); Bad("a\\ "::bytes, M.InvalidName, 1);
+  Bad("m\u{fc}nchen.de"::bytes, M.NotASCII, 1); Bad("a\\\u{fc}"::bytes, M.NotASCII, 1);
+  part.start := 3; part.count := 3; ASSERT(M.ParseName(small, part, name, at) = M.InvalidRange); ASSERT(at = -1);
+  text[0] := 120; text[1] := 97; text[2] := 46; text[3] := 46; part.start := 1; part.count := 3;
+  ASSERT(M.ParseName(text, part, name, at) = M.InvalidName); ASSERT(at = 3);   (* an offset in text, not in part *)
+
+  (* A label of 63 and of 64 bytes. *)
+  ASSERT(Long(63, 63, name, at) = M.Ok); ASSERT(Long(64, 64, name, at) = M.InvalidName); ASSERT(at = 63);
+  (* 253 letters and dots make 255 bytes, and 254 make 256. A final dot counts for nothing. *)
+  ASSERT(Long(253, 50, name, at) = M.Ok); ASSERT(Long(254, 50, name, at) = M.InvalidName);
+  ASSERT(Long(254, 1, name, at) = M.Ok);     (* 127 labels, and the dot at the end *)
+  ASSERT(Long(255, 1, name, at) = M.InvalidName);
+
+  (* The longest text: four labels, 250 bytes, each written as \000. *)
+  n := 0;
+  FOR i := 0 TO 249 DO
+    IF (i > 0) & (i MOD 63 = 0) THEN text[n] := 46; INC(n) END;
+    text[n] := 92; text[n + 1] := 48; text[n + 2] := 48; text[n + 3] := 48; INC(n, 4)
+  END;
+  ASSERT(n = M.MaxText); part.start := 0; part.count := n; ASSERT(M.ParseName(text, part, name, at) = M.Ok);
+  ASSERT(M.FormatName(name, out, i) = M.Ok); ASSERT(i = n);
+  ASSERT(Name("abcde"::bytes, name) = M.Ok); ASSERT(M.FormatName(name, small, n) = M.Ok); ASSERT(n = 5);
+  ASSERT(Name("abcdef"::bytes, name) = M.Ok); small[0] := 7;
+  ASSERT(M.FormatName(name, small, n) = M.NoSpace); ASSERT((n = 5) & (small[0] = 7));
+
+  ASSERT(Name("WWW.example.org"::bytes, name) = M.Ok); ASSERT(Name("www.EXAMPLE.org"::bytes, other) = M.Ok);
+  ASSERT(M.SameName(name, other)); ASSERT(Name("www.example.or"::bytes, other) = M.Ok); ASSERT(~M.SameName(name, other));
+  ASSERT(Name("a[.b"::bytes, name) = M.Ok); ASSERT(Name("a{.b"::bytes, other) = M.Ok); ASSERT(~M.SameName(name, other));
+  ASSERT(Name("a.LocalHost"::bytes, name) = M.Ok); ASSERT(Name("localhost"::bytes, other) = M.Ok);
+  ASSERT(M.EndsIn(name, other) & M.EndsIn(other, other) & ~M.EndsIn(other, name));
+  ASSERT(Name("notlocalhost"::bytes, name) = M.Ok); ASSERT(~M.EndsIn(name, other));
+  ASSERT(Name("a\\.localhost"::bytes, name) = M.Ok); ASSERT(~M.EndsIn(name, other));
+  ASSERT(Name("localhost.org"::bytes, name) = M.Ok); ASSERT(~M.EndsIn(name, other));
+  ASSERT(Name("a.localhosx"::bytes, name) = M.Ok); ASSERT(~M.EndsIn(name, other))
+END Names;
+
+(* ---- Messages ---- *)
+
+PROCEDURE Put(b: INTEGER);
+BEGIN wire[used] := b; INC(used)
+END Put;
+
+PROCEDURE Put16(w: INTEGER);
+BEGIN Put(w DIV 256); Put(w MOD 256)
+END Put16;
+
+(* A response to "a", type A, id 1234H. The question ends at 19. *)
+PROCEDURE Start(flags, answers, authorities: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO 40 DO wire[i] := 0 END;
+  used := 0; q.id := 1234H; q.type := M.A; ASSERT(Name("a"::bytes, q.name) = M.Ok);
+  Put16(1234H); Put16(flags); Put16(1); Put16(answers); Put16(authorities); Put16(0);
+  Put(1); Put(97); Put(0); Put16(1); Put16(1)
+END Start;
+
+PROCEDURE Head(type, size: INTEGER);
+BEGIN Put16(type); Put16(1); Put16(0); Put16(60); Put16(size)
+END Head;
+
+PROCEDURE Judged(): INTEGER;
+VAR final: M.Name; hops: INTEGER;
+BEGIN final := q.name; hops := 0
+RETURN M.Follow(wire, used, q, final, hops)
+END Judged;
+
+PROCEDURE Opened(): INTEGER;
+VAR r: M.Reader;
+BEGIN RETURN M.Open(r, wire, used, q)
+END Opened;
+
+PROCEDURE Acceptance;
+VAR r: M.Reader; record, before: M.Record; i, n: INTEGER; small: ARRAY 18 OF BYTE; out: ARRAY 4 OF BYTE;
+BEGIN
+  (* The answer that the plan of this library names: id 1234H, flags 8180H, owner C00CH, 192.0.2.1. *)
+  Start(8180H, 1, 0); Put16(0C00CH); Head(M.A, 4); Put(192); Put(0); Put(2); Put(1);
+  ASSERT(M.Open(r, wire, used, q) = M.Ok); ASSERT(M.Next(r, wire, record) = M.Ok);
+  ASSERT((record.type = M.A) & (record.ttl = 60) & (record.section = M.Answer) & M.SameName(record.owner, q.name));
+  ASSERT(M.CopyContent(wire, record, out, n) = M.Ok);
+  ASSERT((n = 4) & (out[0] = 192) & (out[1] = 0) & (out[2] = 2) & (out[3] = 1));
+  before := record; ASSERT(M.Next(r, wire, record) = M.Done); ASSERT(M.Next(r, wire, record) = M.Done);
+  ASSERT(record.data.start = before.data.start); ASSERT(Judged() = M.Ok);
+  record.data.start := 65536; ASSERT(M.CopyContent(wire, record, out, n) = M.InvalidRange);
+  record.data.start := 0; record.data.count := 5; ASSERT(M.CopyContent(wire, record, out, n) = M.NoSpace); ASSERT(n = 4);
+
+  (* Each thing that makes it an answer to something else. *)
+  ASSERT(Opened() = M.Ok);
+  q.id := 1235H; ASSERT(Opened() = M.Mismatch); q.id := 1234H;
+  q.type := M.AAAA; ASSERT(Opened() = M.Mismatch); q.type := M.A;
+  ASSERT(Name("b"::bytes, q.name) = M.Ok); ASSERT(Opened() = M.Mismatch);
+  ASSERT(Name("A"::bytes, q.name) = M.Ok); ASSERT(Opened() = M.Ok);
+  wire[2] := 1; ASSERT(Opened() = M.Mismatch);           (* a query *)
+  wire[2] := 89H; ASSERT(Opened() = M.Mismatch);         (* another kind of query *)
+  wire[2] := 83H; ASSERT(Opened() = M.Truncated); ASSERT(Judged() = M.Truncated); wire[2] := 81H;
+  wire[5] := 0; ASSERT(Opened() = M.Mismatch); wire[5] := 2; ASSERT(Opened() = M.Mismatch); wire[5] := 1;
+  wire[18] := 3; ASSERT(Opened() = M.Mismatch); wire[18] := 1; ASSERT(Opened() = M.Ok);   (* the class *)
+  ASSERT(M.Open(r, wire, 65537, q) = M.InvalidRange); ASSERT(M.Open(r, wire, -1, q) = M.InvalidRange);
+  FOR i := 0 TO 18 DO ASSERT(M.Open(r, wire, i, q) = M.Mismatch) END;
+  FOR i := 19 TO used - 1 DO n := used; used := i; ASSERT(Judged() = M.Corrupt); used := n END;
+  FOR i := 0 TO 17 DO small[i] := wire[i] END;
+  ASSERT(M.Open(r, wire, used, q) = M.Ok); ASSERT(M.Next(r, small, record) = M.InvalidRange);
+  Put(99); ASSERT(Judged() = M.Ok);                      (* bytes after the last record are nobody's *)
+
+  (* A record count that the bytes cannot hold is refused before any record. *)
+  Start(8180H, 65535, 65535); ASSERT(Opened() = M.Corrupt)
+END Acceptance;
+
+(* An error whose head stands alone, without the question. Only an error is believed so, and not that the name does not exist. *)
+PROCEDURE HeadAlone;
+VAR r: M.Reader; record: M.Record;
+
+  PROCEDURE Alone(flags: INTEGER): INTEGER;
+  BEGIN used := 0; Put16(1234H); Put16(flags); Put16(0); Put16(0); Put16(0); Put16(0)
+  RETURN Judged()
+  END Alone;
+
+BEGIN
+  Start(8180H, 0, 0); ASSERT(Alone(8181H) = M.ServerFailure); ASSERT(M.Open(r, wire, used, q) = M.Ok);
+  ASSERT(M.ResponseCode(r) = 1); ASSERT(M.Next(r, wire, record) = M.Done); ASSERT(M.NextAnswer(r, wire, q.name, record) = M.Done);
+  ASSERT(Alone(8182H) = M.ServerFailure); ASSERT(Alone(8185H) = M.ServerFailure); ASSERT(Alone(818FH) = M.ServerFailure);
+  ASSERT(Alone(8180H) = M.Mismatch); ASSERT(Alone(8183H) = M.Mismatch);                 (* no error, or no such name *)
+  ASSERT(Alone(0181H) = M.Mismatch); ASSERT(Alone(8981H) = M.Mismatch);                 (* no response, or another kind *)
+  ASSERT(Alone(8181H) = M.ServerFailure); q.id := 1235H; ASSERT(Judged() = M.Mismatch); q.id := 1234H;
+  Put(0); ASSERT(Judged() = M.Mismatch); used := 11; ASSERT(Judged() = M.Mismatch); used := 12;
+  wire[5] := 1; ASSERT(Judged() = M.Mismatch); wire[5] := 0; wire[7] := 1; ASSERT(Judged() = M.Mismatch); wire[7] := 0;
+  wire[9] := 1; ASSERT(Judged() = M.Mismatch); wire[9] := 0; wire[11] := 1; ASSERT(Judged() = M.Mismatch); wire[11] := 0
+END HeadAlone;
+
+(* A CNAME for a, whose target is written by the caller, inside a message that is right otherwise. *)
+PROCEDURE Target(b0, b1, size: INTEGER);
+BEGIN Start(8180H, 1, 0); Put16(0C00CH); Head(M.CNAME, size); Put(b0); Put(b1)
+END Target;
+
+PROCEDURE Pointers;
+VAR i, k: INTEGER; r: M.Reader; record: M.Record;
+BEGIN
+  (* The content begins at 31. *)
+  Target(0C0H, 12, 2); ASSERT(Judged() = M.AliasLoop);   (* sound, but an alias of itself *)
+  Target(0C0H, 31, 2); ASSERT(Judged() = M.Corrupt);     (* a pointer to itself *)
+  Target(0C0H, 33, 2); Put(0); ASSERT(Judged() = M.Corrupt);   (* forwards *)
+  Target(0FFH, 0FFH, 2); ASSERT(Judged() = M.Corrupt);   (* past the end *)
+  Target(40H, 0, 2); ASSERT(Judged() = M.Corrupt); Target(80H, 0, 2); ASSERT(Judged() = M.Corrupt);
+  Target(1, 98, 4); Put16(0C01FH); ASSERT(Judged() = M.Corrupt);   (* a label, then back to that label *)
+  Target(1, 98, 4); Put16(0C021H); ASSERT(Judged() = M.Corrupt);   (* a label, then the pointer itself *)
+  Target(3, 1, 6); Put(98); Put(0); Put16(0C020H); ASSERT(Judged() = M.Corrupt);   (* back, but into its own label *)
+  Target(64, 1, 66); FOR i := 1 TO 64 DO Put(0) END; ASSERT(Judged() = M.Corrupt);  (* a label of 64 bytes, all there *)
+  Target(1, 98, 3); Put(0); ASSERT(Judged() = M.Alias);
+  Target(1, 98, 4); Put(0); Put(0); ASSERT(Judged() = M.Corrupt);  (* the name must fill its content *)
+  Target(1, 98, 2); Put(0); ASSERT(Judged() = M.Corrupt);
+
+  (* A long chain of pointers: 127 may be followed, and not one more. The pointers lie in a record of an
+     unknown type at 31, each leading to the one before it, and the first to the name in the question. *)
+  FOR i := 126 TO 127 DO
+    Start(8180H, 2, 0); Put16(0C00CH); Head(999, 256); Put16(0C00CH);
+    WHILE used < 31 + 256 DO Put16(0C000H + used - 2) END;
+    Put16(0C000H + 31 + 2 * i - 2); Head(M.A, 4); Put16(0); Put16(0);
+    ASSERT(M.Open(r, wire, used, q) = M.Ok); ASSERT(M.Next(r, wire, record) = M.Ok);
+    ASSERT((record.type = 999) & (record.data.start = 31) & (record.data.count = 256));
+    IF i = 126 THEN ASSERT(Judged() = M.Ok) ELSE ASSERT(Judged() = M.Corrupt) END
+  END;
+
+  (* The same chain, with a record for each pointer in it, each one jump longer than the one before. Follow knows the chain already
+     when it comes to the record that is too long, and must refuse what Next refuses. *)
+  FOR i := 126 TO 127 DO
+    Start(8180H, 1 + i, 0); Put16(0C00CH); Head(999, 256); Put16(0C00CH);
+    WHILE used < 31 + 256 DO Put16(0C000H + used - 2) END;
+    FOR k := 1 TO i DO Put16(0C000H + 31 + 2 * k - 2); Head(M.A, 4); Put16(0); Put16(0) END;
+    ASSERT(M.Open(r, wire, used, q) = M.Ok); FOR k := 1 TO 127 DO ASSERT(M.Next(r, wire, record) = M.Ok) END;
+    IF i = 127 THEN ASSERT(M.Next(r, wire, record) = M.Corrupt); ASSERT(Judged() = M.Corrupt)
+    ELSE ASSERT(M.Next(r, wire, record) = M.Done); ASSERT(Judged() = M.Ok)
+    END
+  END;
+
+  (* Names of 255 and 256 bytes: labels of 63, 63, 63 and then 59 or 60 before the a. *)
+  FOR i := 59 TO 60 DO
+    Start(8180H, 1, 0);
+    WHILE used < 19 + 192 DO Put(63); WHILE (used - 19) MOD 64 # 0 DO Put(98) END END;
+    Put(i); WHILE used < 19 + 193 + i DO Put(98) END;
+    Put16(0C00CH); Head(M.A, 4); Put16(0); Put16(0);
+    IF i = 59 THEN ASSERT(Judged() = M.NoRecord) ELSE ASSERT(Judged() = M.Corrupt) END
+  END;
+
+  (* A name may reach over the record that points to it, as the owner's may here, from a byte at 31 to a zero in the record
+     behind. The same name in the content is too long for it, whoever has read it before. *)
+  FOR i := 0 TO 1 DO
+    Start(8180H, 3, 0); Put16(0C00CH); Head(999, 1); Put(22);          (* a label of 22 bytes, from 32 to 53 *)
+    Put16(0C01FH); Head(M.NS, 2); IF i = 0 THEN Put16(0C00CH) ELSE Put16(0C01FH) END;
+    Put16(0C00CH); Put(0); Put(1); Put(0); Put(1); Put16(0); Put16(0); Put16(4); Put16(0); Put16(0);
+    ASSERT((wire[31] = 22) & (wire[54] = 0)); ASSERT(M.Open(r, wire, used, q) = M.Ok); ASSERT(M.Next(r, wire, record) = M.Ok);
+    IF i = 0 THEN ASSERT(M.Next(r, wire, record) = M.Ok); ASSERT(Judged() = M.Ok)
+    ELSE ASSERT(M.Next(r, wire, record) = M.Corrupt); ASSERT(Judged() = M.Corrupt)
+    END
+  END
+END Pointers;
+
+PROCEDURE Contents;
+
+  PROCEDURE Case(type, size, status: INTEGER);
+  VAR i: INTEGER; r: M.Reader; record: M.Record;
+  BEGIN
+    Start(8180H, 1, 0); Put16(0C00CH); Head(type, size);
+    FOR i := 1 TO size DO Put(0) END;
+    ASSERT(M.Open(r, wire, used, q) = M.Ok); record.ttl := -5; ASSERT(M.Next(r, wire, record) = status);
+    IF status = M.Corrupt THEN ASSERT(record.ttl = -5); ASSERT(M.Next(r, wire, record) = M.Corrupt) END
+  END Case;
+
+BEGIN
+  Case(M.A, 3, M.Corrupt); Case(M.A, 4, M.Ok); Case(M.A, 5, M.Corrupt); Case(M.A, 0, M.Corrupt);
+  Case(M.AAAA, 15, M.Corrupt); Case(M.AAAA, 16, M.Ok); Case(M.AAAA, 17, M.Corrupt);
+  Case(M.CNAME, 0, M.Corrupt); Case(M.NS, 1, M.Ok); Case(M.PTR, 2, M.Corrupt);
+  Case(M.MX, 2, M.Corrupt); Case(M.MX, 3, M.Ok); Case(M.MX, 4, M.Corrupt);
+  Case(M.SRV, 6, M.Corrupt); Case(M.SRV, 7, M.Ok); Case(M.SRV, 8, M.Corrupt);
+  Case(M.TXT, 0, M.Corrupt); Case(M.TXT, 1, M.Ok); Case(M.TXT, 3, M.Ok);
+  Case(M.SOA, 21, M.Corrupt); Case(M.SOA, 22, M.Ok); Case(M.SOA, 23, M.Corrupt);
+  Case(257, 0, M.Ok); Case(65280, 9, M.Ok);
+  (* A TXT piece that runs past its record *)
+  Start(8180H, 1, 0); Put16(0C00CH); Head(M.TXT, 3); Put(3); Put(98); Put(98); Put(98); ASSERT(Judged() = M.Corrupt)
+END Contents;
+
+(* ---- What a response means ---- *)
+
+(* A chain of count aliases, each a name of one label, from a onwards; then an address, if wanted. *)
+PROCEDURE Chain(count: INTEGER; address: BOOLEAN; authority: INTEGER);
+VAR i: INTEGER;
+
+  PROCEDURE Link(i: INTEGER);
+  BEGIN Put(1); Put(97 + i); Put(0)
+  END Link;
+
+BEGIN
+  Start(8180H, count + ORD(address), ORD(authority # 0));
+  IF address THEN Link(count); Head(M.A, 4); Put16(0); Put16(0) END;
+  FOR i := count - 1 TO 0 BY -1 DO Link(i); Head(M.CNAME, 3); Link(i + 1) END;   (* the worst order *)
+  IF authority = M.SOA THEN Put(0); Head(M.SOA, 22); FOR i := 1 TO 22 DO Put(0) END
+  ELSIF authority = M.NS THEN Put(0); Head(M.NS, 1); Put(0)
+  END
+END Chain;
+
+PROCEDURE Meaning;
+VAR final, want: M.Name; hops: INTEGER;
+BEGIN
+  Chain(16, TRUE, 0); final := q.name; hops := 0; ASSERT(M.Follow(wire, used, q, final, hops) = M.Ok);
+  ASSERT(Name("q"::bytes, want) = M.Ok); ASSERT(M.SameName(final, want) & (hops = 16));
+  Chain(17, TRUE, 0); final := q.name; hops := 0; ASSERT(M.Follow(wire, used, q, final, hops) = M.AliasLoop);
+  ASSERT(M.SameName(final, q.name) & (hops = 0));
+  (* The count goes on over several messages. *)
+  Chain(1, TRUE, 0); hops := 15; ASSERT(M.Follow(wire, used, q, final, hops) = M.Ok); ASSERT(hops = 16);
+  ASSERT(M.Follow(wire, used, q, final, hops) = M.AliasLoop);
+  Chain(2, FALSE, 0); hops := 0; ASSERT(M.Follow(wire, used, q, final, hops) = M.Alias);
+  ASSERT(Name("c"::bytes, want) = M.Ok); ASSERT(M.SameName(final, want) & (hops = 2));
+  Chain(2, FALSE, M.SOA); ASSERT(Judged() = M.NoRecord); Chain(2, FALSE, M.NS); ASSERT(Judged() = M.Alias);
+  Chain(0, FALSE, 0); ASSERT(Judged() = M.NoRecord); Chain(0, FALSE, M.SOA); ASSERT(Judged() = M.NoRecord);
+  Chain(0, FALSE, M.NS); ASSERT(Judged() = M.ServerFailure);   (* it only names other servers *)
+  wire[2] := 85H; ASSERT(Judged() = M.NoRecord);               (* unless it speaks for the name *)
+  Chain(0, TRUE, 0); wire[3] := 83H; ASSERT(Judged() = M.NoName); wire[3] := 82H; ASSERT(Judged() = M.ServerFailure);
+  wire[3] := 85H; ASSERT(Judged() = M.ServerFailure); wire[3] := 80H; ASSERT(Judged() = M.Ok);
+  (* An address of some other name is not an answer, and neither is one in another section or class. *)
+  wire[20] := 98; ASSERT(Judged() = M.NoRecord); wire[20] := 97; ASSERT(Judged() = M.Ok);
+  wire[25] := 3; ASSERT(Judged() = M.NoRecord); wire[25] := 1;
+  wire[7] := 0; wire[11] := 1; ASSERT(Judged() = M.NoRecord);
+  hops := -1; ASSERT(M.Follow(wire, used, q, final, hops) = M.InvalidRange); ASSERT(hops = -1);
+  (* Who asks for the alias itself gets it. *)
+  Chain(1, FALSE, 0); q.type := M.CNAME; wire[16] := M.CNAME; ASSERT(Judged() = M.Ok)
+END Meaning;
+
+PROCEDURE Queries;
+VAR out: ARRAY M.MaxQuery OF BYTE; small: ARRAY 18 OF BYTE; n, at: INTEGER; none: M.Question;
+BEGIN
+  q.id := 65535; q.type := 1; ASSERT(Name("a"::bytes, q.name) = M.Ok); n := -7;
+  ASSERT(M.BuildQuery(q, small, n) = M.NoSpace); ASSERT((n = -7) & (small[0] = 0));
+  ASSERT(M.BuildQuery(q, out, n) = M.Ok); ASSERT((n = 19) & (out[0] = 255) & (out[2] = 1));
+  q.id := 65536; ASSERT(M.BuildQuery(q, out, n) = M.InvalidRange); q.id := -1;
+  ASSERT(M.BuildQuery(q, out, n) = M.InvalidRange); q.id := 0; q.type := 0;
+  ASSERT(M.BuildQuery(q, out, n) = M.InvalidRange); q.type := 65536; ASSERT(M.BuildQuery(q, out, n) = M.InvalidRange);
+  none.type := 1; ASSERT(M.BuildQuery(none, out, n) = M.InvalidRange); ASSERT(n = 19); q.type := 1;
+  ASSERT(Long(253, 50, q.name, at) = M.Ok); ASSERT(M.BuildQuery(q, out, n) = M.Ok); ASSERT(n = M.MaxQuery)
+END Queries;
+
+(* Of a whole answer, only the records that Follow has found: not those of another class, type, name or section. *)
+PROCEDURE Answers;
+VAR r, before: M.Reader; record: M.Record; other: M.Name; small: ARRAY 40 OF BYTE; i, n: INTEGER; out: ARRAY 4 OF BYTE;
+
+  PROCEDURE Address(class, last: INTEGER);
+  BEGIN Put16(M.A); Put16(class); Put16(0); Put16(60); Put16(4); Put16(0C000H); Put(2); Put(last)
+  END Address;
+
+  PROCEDURE Gives(final: M.Name; last: INTEGER);
+  BEGIN
+    ASSERT(M.NextAnswer(r, wire, final, record) = M.Ok); ASSERT(M.CopyContent(wire, record, out, n) = M.Ok);
+    ASSERT((n = 4) & (out[3] = last) & M.SameName(record.owner, final) & (record.ttl = 60))
+  END Gives;
+
+BEGIN
+  Start(8180H, 8, 1); ASSERT(Name("b"::bytes, other) = M.Ok);
+  Put16(0C00CH); Put16(M.A); Put16(3); Put16(0); Put16(0); Put16(100); FOR i := 1 TO 100 DO Put(120) END;   (* class 3 *)
+  Put16(0C00CH); Address(1, 1); Put(1); Put(98); Put(0); Address(1, 66); Put16(0C00CH); Head(M.TXT, 1); Put(0);
+  Put(1); Put(65); Put(0); Address(1, 2); Put(1); Put(97); Put16(0C00CH); Address(1, 67); Put(1); Put(97); Put16(0C00EH); Address(1, 3);
+  Put16(0C00CH); Address(1, 4);
+  Put16(0C00CH); Address(1, 68);                                       (* in the section for authorities *)
+  ASSERT(Judged() = M.Ok); ASSERT(M.Open(r, wire, used, q) = M.Ok); before := r;
+  Gives(q.name, 1); Gives(q.name, 2); Gives(q.name, 3); Gives(q.name, 4); record.ttl := -5;
+  ASSERT(M.NextAnswer(r, wire, q.name, record) = M.Done); ASSERT(M.NextAnswer(r, wire, q.name, record) = M.Done); ASSERT(record.ttl = -5);
+  r := before; Gives(other, 66); Gives(q.name, 2); Gives(q.name, 3); Gives(q.name, 4);   (* the name may change on the way *)
+  r := before; ASSERT(M.NextAnswer(r, small, q.name, record) = M.InvalidRange); ASSERT(M.Next(r, wire, record) = M.Ok);
+
+  (* Without Follow it still stays within the message. *)
+  Start(8180H, 1, 0); Put16(0C00CH); Head(M.A, 4); Put(1); Put(2); Put(3); ASSERT(M.Open(r, wire, used, q) = M.Ok); record.ttl := -5;
+  ASSERT(M.NextAnswer(r, wire, q.name, record) = M.Corrupt); ASSERT(M.NextAnswer(r, wire, q.name, record) = M.Corrupt); ASSERT(record.ttl = -5);
+  Start(8180H, 1, 0); Put(63); FOR i := 1 TO 15 DO Put(0) END; ASSERT(M.Open(r, wire, used, q) = M.Ok);
+  ASSERT(M.NextAnswer(r, wire, q.name, record) = M.Corrupt)
+END Answers;
+
+(* A message of almost 65535 bytes: every record has a name that takes 126 jumps, and there are as many aliases as we
+   follow, each found only in the last records. tests/scripted measures what such a message costs. *)
+PROCEDURE Hostile;
+VAR i, count: INTEGER;
+BEGIN
+  count := 5400; Start(8180H, count, 0); Put16(0C00CH); Head(999, 252); Put16(0C00CH);
+  WHILE used < 31 + 252 DO Put16(0C000H + used - 2) END;
+  FOR i := 1 TO count - 18 DO Put16(0C000H + 31 + 250); Head(999, 0) END;
+  FOR i := 15 TO 0 BY -1 DO Put(1); Put(97 + i); Put(0); Head(M.CNAME, 3); Put(1); Put(98 + i); Put(0) END;
+  Put(1); Put(113); Put(0); Head(M.A, 4); Put16(0); Put16(0); ASSERT((used > 60000) & (used <= 65535));
+  ASSERT(Judged() = M.Ok)
+END Hostile;
+
+PROCEDURE main(): INTEGER;
+BEGIN Names; Acceptance; HeadAlone; Pointers; Contents; Meaning; Queries; Answers; Hostile
+RETURN 0 END main;
+END Main.

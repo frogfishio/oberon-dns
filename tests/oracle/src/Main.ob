@@ -1,0 +1,27 @@
+MODULE Main;
+(* DNS.Message against a second decoder, on messages made by chance. The seed is fixed, so every run is the same. *)
+IMPORT K := Maker, O := Oracle, Check, S := DNS.Internal.Status;
+
+CONST Messages = 160;
+
+PROCEDURE Queries;
+BEGIN
+  Check.Query(4660, 1, "www.example.org"::bytes, "12340100000100000000000003777777076578616d706c65036f72670000010001"::bytes);
+  Check.Query(0, 65535, "a."::bytes, "000001000001000000000000016100ffff0001"::bytes);
+  Check.Query(65535, 1, "."::bytes, "ffff010000010000000000000000010001"::bytes);
+  Check.Query(255, 28, "_sip._TCP.x-1"::bytes, "00ff01000001000000000000045f736970045f54435003782d3100001c0001"::bytes);
+  Check.Query(256, 28, "a\\.b.c\\\\\\032\\255\\000\\097"::bytes, "01000100000100000000000003612e6206635c20ff006100001c0001"::bytes)
+END Queries;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  Queries; K.Seed(1035);
+  FOR i := 1 TO Messages DO K.Message; Check.Message END;
+  (* The cases must reach every end that a message can have, and most of all complete ones. *)
+  ASSERT(O.reached[S.Ok] > 1000); ASSERT(O.reached[S.NoName] > 100); ASSERT(O.reached[S.NoRecord] > 100);
+  ASSERT(O.reached[S.ServerFailure] > 100); ASSERT(O.reached[S.Corrupt] > 5000); ASSERT(O.reached[S.AliasLoop] > 100);
+  ASSERT(O.reached[S.Mismatch] > 1000); ASSERT(O.reached[S.Truncated] > 100); ASSERT(O.reached[S.Alias] > 100);
+RETURN 0
+END main;
+END Main.

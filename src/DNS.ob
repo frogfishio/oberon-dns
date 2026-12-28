@@ -1,0 +1,650 @@
+(** Host names to addresses, and other DNS records, with one time limit for all waiting of a call. The functions give a
+    status, and a result only after Ok. Plain DNS can be forged by anybody on the way to the server: do not take an
+    address or a text as proof of who you are talking to. *)
+MODULE DNS;
+IMPORT Bytes, H := DNS.Hosts, IP := Net.IP, M := DNS.Message, Managed := Bytes.Managed, S := DNS.Internal.Status,
+       System := DNS.System, T := Text, ASCII := Text.ASCII, Time, X := DNS.Internal.Exchange;
+
+CONST
+  (** Done. *)
+  Ok* = S.Ok;
+  (** A setting, a server or the record type is not allowed. Nothing was asked. *)
+  InvalidRange* = S.InvalidRange;
+  (** This cannot be a name: an empty or too long part, a wrong character, or for a lookup something that is neither
+      a host name nor an address, such as 192.0.2.300. Nothing was asked. *)
+  InvalidName* = S.InvalidName;
+  (** The name has letters outside ASCII. Write it in its ASCII form, such as xn--mnchen-3ya.de. *)
+  NotASCII* = S.NotASCII;
+  (** The name ends in .local and belongs to multicast DNS, which this library does not speak. Nothing was asked.
+      Servers that you name yourself are asked for it. *)
+  LocalOnly* = S.LocalOnly;
+  (** /etc/resolv.conf cannot be read or names no usable server. Name servers in Settings.servers. *)
+  NoServers* = S.NoServers;
+  (** The name does not exist. Asking again soon does not help. *)
+  NoName* = S.NoName;
+  (** The name exists, but has no address of the family you want, or no record of this type. Also if /etc/hosts has the
+      name, but with no address that can be used. *)
+  NoRecord* = S.NoRecord;
+  (** The servers reported an error, refused, or only pointed to other servers. A later try may succeed. *)
+  ServerFailure* = S.ServerFailure;
+  (** A server sent a malformed answer, and no other one a good answer. *)
+  Corrupt* = S.Corrupt;
+  (** No server answered in time. A later try may succeed. *)
+  TimedOut* = S.TimedOut;
+  (** The system could not send to any server, or the TCP connection to it failed. Often there is no network. *)
+  Unreachable* = S.Unreachable;
+  (** More than 16 aliases, one behind the other. *)
+  AliasLoop* = S.AliasLoop;
+  (** More than MaxAddresses addresses or MaxRecords records. Nothing is dropped in silence. *)
+  TooLarge* = S.TooLarge;
+  (** The random source of the system failed. Nothing was sent. *)
+  NoRandom* = S.NoRandom;
+  (** The system refused a socket or something else that the call needs, often because too many files are open. *)
+  Failed* = S.Failed;
+  (** From AsText only: it is no TXT record, or its bytes are not UTF-8. *)
+  NotText* = S.NotText;
+  (** /etc/hosts exists but cannot be read, or not to its end. No server was asked, since the file may say something
+      else about just this name. *)
+  HostsUnreadable* = S.HostsUnreadable;
+
+  (* Record types *)
+
+  (** Record type for Query: an IPv4 address. *)
+  A* = M.A;
+  (** Record type for Query: a name server of the domain. *)
+  NS* = M.NS;
+  (** Record type for Query: the name that this one is an alias of. *)
+  CNAME* = M.CNAME;
+  (** Record type for Query: the name of an address. ReverseName gives the name to ask for. *)
+  PTR* = M.PTR;
+  (** Record type for Query: a mail server of the domain, with a priority. *)
+  MX* = M.MX;
+  (** Record type for Query: text, which AsText reads. *)
+  TXT* = M.TXT;
+  (** Record type for Query: an IPv6 address. *)
+  AAAA* = M.AAAA;
+  (** Record type for Query: a server for one service, with priority, weight and port. *)
+  SRV* = M.SRV;
+
+  (* Limits and times *)
+
+  (** The most addresses that a lookup can give. *)
+  MaxAddresses* = 128;   (* LIMITS.md#addresses-of-a-lookup *)
+  (** The most records that a query can give. *)
+  MaxRecords* = 256;   (* LIMITS.md#records-of-an-answer *)
+  (** The most servers in Settings.servers. *)
+  MaxServers* = 8;   (* LIMITS.md#servers-to-ask *)
+  (** What Defaults puts into Settings.millis: 10 seconds for the whole call. *)
+  DefaultMillis* = 10000;
+  (** What Defaults puts into Settings.tryMillis: 2 seconds for one server. *)
+  DefaultTryMillis* = 2000;
+  (** What Defaults puts into Settings.graceMillis: a quarter of a second for the family that is late. *)
+  DefaultGraceMillis* = 250;
+
+  Port = 53; Loopback4 = "127.0.0.1"; Loopback6 = "::1";
+
+TYPE
+     (** The addresses of a host, items[0] to items[count - 1]: from DNS with IPv4 first, or from /etc/hosts in the
+         order of its lines.
+         complete is FALSE if the servers gave the addresses of one family and no usable answer about the other, or
+         not in time. More addresses may exist then. *)
+     Addresses* = RECORD
+       count*: INTEGER; complete*: BOOLEAN;
+       items*: ARRAY MaxAddresses OF IP.Address
+     END;
+
+     (** One record of an answer. type and ttl, in seconds, are always set. The other fields depend on type:
+         address for A and AAAA; host, the name it leads to, for CNAME, NS, PTR, MX and SRV, where "." means none;
+         priority for MX and SRV, the lowest first; weight and port for SRV; and data, the content as it came, for
+         TXT and every type not named here.
+         All of it comes from the network. Check a host before it reaches a shell, a page or a path. *)
+     Record* = RECORD
+       type*, ttl*: INTEGER;    (* ttl is in seconds *)
+       address*: IP.Address;    (* A and AAAA *)
+       host*: STRING;           (* CNAME, NS, PTR, MX and SRV: the name it leads to; "." means none *)
+       priority*: INTEGER;      (* MX and SRV: the lowest comes first *)
+       weight*, port*: INTEGER; (* SRV *)
+       data*: BYTES             (* TXT and every type not named above: the content as it came *)
+     END;
+
+     (** The records found, records[0] to records[count - 1]. name is the name that has them: the one you gave, or
+         the one its aliases lead to. *)
+     Answer* = RECORD
+       name*: STRING; count*: INTEGER;
+       records*: ARRAY MaxRecords OF Record
+     END;
+
+     (** How to ask. Call Defaults first, and then change what you need.
+         servers: up to 8, separated by spaces, such as "192.0.2.1 2001:db8::1 127.0.0.1:5353"; empty for those of
+         the system. family, for lookups only: IP.IPv4, IP.IPv6, or 0 for both. millis: the time for the whole call. Nothing is waited for
+         after it. Only what has arrived is still read, which can take 10 ms for each family, or 50 in a debug build, and /etc/hosts is read to its end.
+         tryMillis: the time for one server to answer once, before the next one is asked. graceMillis: once there
+         are addresses of one family, the time for those of the other.
+         0 in millis or tryMillis is no time: no server is asked. *)
+     Settings* = RECORD
+       servers*: STRING;     (* "192.0.2.1 2001:db8::1 127.0.0.1:5353". Empty: those of the system *)
+       family*: INTEGER;     (* Lookup only: IP.IPv4, IP.IPv6, or 0 for both *)
+       millis*: INTEGER;     (* for the whole call. 0 is no time: no server is asked *)
+       tryMillis*: INTEGER;  (* for one server to answer once, before the next one is asked; likewise *)
+       graceMillis*: INTEGER (* once there are addresses of one family, for those of the other *)
+     END;
+
+     Servers = RECORD count: INTEGER; items: ARRAY MaxServers OF IP.Endpoint END;
+
+     (* What one lookup has to do its work with. *)
+     Session = RECORD
+       servers: Servers; tryMillis: INTEGER; due: Time.Instant;
+       own: BOOLEAN;                               (* the caller named the servers *)
+       grace: INTEGER
+     END;
+
+     (* The way of one question from server to server and from alias to alias. *)
+     Hunt = RECORD
+       call: X.Call; asked: BOOLEAN;
+       failed: ARRAY MaxServers OF BOOLEAN; turn, silent, worst: INTEGER;
+       aliases: INTEGER; final: M.Name;            (* the owner of the records found *)
+       over: BOOLEAN; status: INTEGER              (* Ok: call.wire holds records of this type for final *)
+     END;
+
+(* ---- Names ---- *)
+
+PROCEDURE ParseName(text: STRING; VAR name: M.Name): INTEGER;
+VAR buffer: ARRAY M.MaxText + 2 OF BYTE; part: Bytes.Range; i, at, status: INTEGER;
+BEGIN
+  part.start := 0; part.count := LEN(text); status := Ok;
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF ORD(text[i]) > 127 THEN status := NotASCII
+    ELSIF i < LEN(buffer) THEN buffer[i] := ORD(text[i])
+    END
+  END;
+  IF (status = Ok) & (LEN(text) > LEN(buffer)) THEN status := InvalidName END;
+  IF status = Ok THEN status := M.ParseName(buffer, part, name, at) END
+RETURN status
+END ParseName;
+
+PROCEDURE FormatName(name: M.Name): STRING;
+VAR buffer: ARRAY M.MaxText OF BYTE; part: Bytes.Range; text: STRING; at: INTEGER;
+BEGIN
+  part.start := 0; ASSERT(M.FormatName(name, buffer, part.count) = M.Ok);
+  ASSERT(T.DecodeField(buffer, part, text, at) = 0)
+RETURN text
+END FormatName;
+
+(* Letters, digits, hyphens and underscores. A last label of digits alone could only be a mistyped
+   address: 192.0.2.300 must not be looked up as a name. *)
+PROCEDURE IsHost(text: STRING): BOOLEAN;
+VAR i: INTEGER; c: CHAR; ok, digits: BOOLEAN;
+BEGIN
+  ok := TRUE; digits := TRUE;
+  FOR i := 0 TO LEN(text) - 1 DO
+    c := text[i];
+    IF c = "." THEN digits := digits OR (i < LEN(text) - 1)
+    ELSIF ~ASCII.IsDigit(c) THEN digits := FALSE; ok := ok & (ASCII.IsAlpha(c) OR (c = "-") OR (c = "_"))
+    END
+  END
+RETURN ok & ~digits
+END IsHost;
+
+(* An address, also with the brackets that IPv6 has in a URL. *)
+PROCEDURE IsAddress(text: STRING; VAR address: IP.Address): BOOLEAN;
+VAR inner: STRING; ok: BOOLEAN;
+BEGIN
+  ok := IP.Parse(text, address);
+  IF ~ok & T.StartsWith(text, "[") & T.EndsWith(text, "]") & (LEN(text) > 2) THEN   (* LIMITS.md#fixed-by-the-standard *)
+    ASSERT(T.Substr(text, 1, LEN(text) - 2, inner)); ok := T.Contains(inner, ":") & IP.Parse(inner, address)
+  END
+RETURN ok
+END IsAddress;
+
+PROCEDURE Below(name: M.Name; suffix: STRING): BOOLEAN;
+VAR other: M.Name;
+BEGIN ASSERT(ParseName(suffix, other) = Ok)
+RETURN M.EndsIn(name, other)
+END Below;
+
+(* Names that must not be sent to the servers: RFC 6761 (invalid), RFC 7686 (onion), and RFC 6762 (local),
+   which speaks of the servers that the system is set to. Whoever names servers may ask them for local. *)
+PROCEDURE Refusal(name: M.Name; own: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF Below(name, "invalid") OR Below(name, "onion") THEN status := NoName
+  ELSIF ~own & Below(name, "local") THEN status := LocalOnly
+  ELSE status := Ok
+  END
+RETURN status
+END Refusal;
+
+(* ---- Settings ---- *)
+
+(** Set everything: the servers of the system, both families, 10 seconds for a call, 2 for one try, and a quarter of
+    a second for a family that is late. *)
+PROCEDURE Defaults*(VAR settings: Settings);
+BEGIN
+  settings.servers := ""; settings.family := 0;
+  settings.millis := DefaultMillis; settings.tryMillis := DefaultTryMillis;
+  settings.graceMillis := DefaultGraceMillis
+END Defaults;
+
+(* The next item of a list with spaces between. *)
+PROCEDURE NextItem(list: STRING; VAR at: INTEGER; VAR item: STRING): BOOLEAN;
+VAR start: INTEGER;
+BEGIN
+  WHILE (at < LEN(list)) & (list[at] = " ") DO INC(at) END;
+  start := at;
+  WHILE (at < LEN(list)) & (list[at] # " ") DO INC(at) END;
+  ASSERT(T.Substr(list, start, at - start, item))
+RETURN at > start
+END NextItem;
+
+PROCEDURE ParseServers(list: STRING; VAR servers: Servers): BOOLEAN;
+VAR item: STRING; address: IP.Address; server: IP.Endpoint; at: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; at := 0; servers.count := 0;
+  WHILE ok & NextItem(list, at, item) DO
+    IF IP.Parse(item, address) THEN ok := IP.MakeEndpoint(address, Port, server)
+    ELSE ok := IP.ParseEndpoint(item, server) & (IP.Port(server) > 0)
+    END;
+    ok := ok & (servers.count < MaxServers);
+    IF ok THEN servers.items[servers.count] := server; INC(servers.count) END
+  END
+RETURN ok & (servers.count > 0)
+END ParseServers;
+
+(* Check the settings without touching the system. *)
+PROCEDURE Prepare(settings: Settings; VAR s: Session): INTEGER;
+VAR millis, status: INTEGER;
+BEGIN
+  status := Ok; s.own := settings.servers # "";
+  IF (settings.family # 0) & (settings.family # IP.IPv4) & (settings.family # IP.IPv6)
+     OR ~X.InTime(settings.millis) OR ~X.InTime(settings.tryMillis) OR ~X.InTime(settings.graceMillis)
+     OR s.own & ~ParseServers(settings.servers, s.servers) THEN status := InvalidRange
+  ELSE
+    millis := settings.millis; s.tryMillis := settings.tryMillis; s.grace := settings.graceMillis;
+    IF s.tryMillis = 0 THEN millis := 0 END;   (* tries without time would never end *)
+    X.SetDue(millis, s.due)
+  END
+RETURN status
+END Prepare;
+
+PROCEDURE FindServers(VAR s: Session): INTEGER;
+VAR list: STRING; status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~s.own THEN
+    status := System.Servers(list);
+    IF (status = Ok) & ~ParseServers(list, s.servers) THEN status := NoServers END
+  END
+RETURN status
+END FindServers;
+
+(* ---- Asking ---- *)
+
+(* How much a failure says about the question, when every server has failed. *)
+PROCEDURE Weight(status: INTEGER): INTEGER;
+VAR weight: INTEGER;
+BEGIN
+  CASE status OF
+    ServerFailure: weight := 5
+  | Corrupt: weight := 4
+  | TimedOut: weight := 3
+  | Unreachable: weight := 2
+  ELSE weight := 1
+  END
+RETURN weight
+END Weight;
+
+(* Remember how a server failed. A silent one gets another turn. One that fails in another way does not. *)
+PROCEDURE Note(VAR h: Hunt; status: INTEGER);
+BEGIN
+  IF status = TimedOut THEN INC(h.silent) ELSE h.failed[h.turn] := TRUE END;
+  IF (h.worst = Ok) OR (Weight(status) > Weight(h.worst)) THEN h.worst := status END
+END Note;
+
+(* Go round the servers to the next one that may still settle the question, and ask it. *)
+PROCEDURE AskNext(s: Session; VAR h: Hunt);
+BEGIN
+  REPEAT
+    INC(h.turn);
+    IF h.turn = s.servers.count THEN
+      IF (h.silent = 0) OR X.Passed(s.due) THEN h.over := TRUE; h.status := h.worst
+      ELSE h.turn := -1; h.silent := 0
+      END
+    ELSIF h.failed[h.turn] THEN (* It had its turn. *)
+    ELSIF X.Passed(s.due) THEN Note(h, TimedOut)
+    ELSE X.Start(h.call, s.servers.items[h.turn], s.tryMillis, s.due); h.asked := TRUE
+    END
+  UNTIL h.over OR h.asked
+END AskNext;
+
+PROCEDURE Ask(s: Session; VAR h: Hunt; name: M.Name);
+VAR i: INTEGER;
+BEGIN
+  h.call.question.name := name; h.turn := -1; h.silent := 0; h.worst := Ok; h.asked := FALSE;
+  FOR i := 0 TO MaxServers - 1 DO h.failed[i] := FALSE END;
+  AskNext(s, h)
+END Ask;
+
+PROCEDURE Begin(s: Session; VAR h: Hunt; name: M.Name; type: INTEGER);
+BEGIN h.call.question.type := type; h.aliases := 0; h.over := FALSE; Ask(s, h, name)
+END Begin;
+
+(* The call has ended. Judge it, and ask again if that does not settle the question. *)
+PROCEDURE Conclude(s: Session; VAR h: Hunt);
+VAR status: INTEGER;
+BEGIN
+  status := h.call.status; h.asked := FALSE;
+  IF status = Ok THEN status := M.Follow(h.call.wire, h.call.used, h.call.question, h.final, h.aliases) END;
+  IF status = M.Alias THEN
+    (* An alias must not make us send what we would not send ourselves. *)
+    IF (Refusal(h.final, s.own) # Ok) OR Below(h.final, "localhost") THEN h.over := TRUE; h.status := NoName
+    ELSE Ask(s, h, h.final)
+    END
+  ELSIF (status = Ok) OR (status = NoName) OR (status = NoRecord) OR (status = AliasLoop) OR (status = NoRandom) THEN
+    h.over := TRUE; h.status := status
+  ELSE Note(h, status); AskNext(s, h)
+  END
+END Conclude;
+
+(* The name as a whole is settled, whatever the other family would say. *)
+PROCEDURE Final(status: INTEGER): BOOLEAN;
+RETURN (status = NoName) OR (status = AliasLoop) OR (status = NoRandom)
+END Final;
+
+(* Pursue the first count hunts at the same time until all are over. If there are two, the first decides
+   alone if it is final, and once one has records, the other has only the grace to come up with its own. *)
+PROCEDURE Pursue(s: Session; VAR hunts: ARRAY OF Hunt; count: INTEGER);
+VAR events: X.Events; grace: Time.Instant; i, millis: INTEGER; moved, short, ended: BOOLEAN;
+BEGIN
+  IF ~X.Open(events) THEN
+    FOR i := 0 TO count - 1 DO hunts[i].over := TRUE; hunts[i].status := Failed END
+  ELSE
+    short := FALSE;
+    REPEAT
+      moved := FALSE; ended := TRUE;
+      FOR i := 0 TO count - 1 DO
+        IF ~hunts[i].over THEN
+          IF X.Busy(hunts[i].call) & X.Step(hunts[i].call, events) THEN moved := TRUE END;
+          IF ~X.Busy(hunts[i].call) THEN Conclude(s, hunts[i]); moved := TRUE END;
+          IF hunts[i].over & (hunts[i].status = Ok) & ~short THEN short := TRUE; X.SetDue(s.grace, grace) END
+        END;
+        ended := ended & hunts[i].over
+      END;
+      IF ~ended & (hunts[0].over & Final(hunts[0].status) OR short & X.Passed(grace)) THEN
+        FOR i := 0 TO count - 1 DO
+          IF ~hunts[i].over THEN X.Stop(hunts[i].call, events, TimedOut); hunts[i].over := TRUE; hunts[i].status := TimedOut END
+        END;
+        ended := TRUE
+      END;
+      IF ~ended & ~moved THEN
+        millis := Time.MaxWaitMillis; IF short THEN millis := X.Left(grace) END;
+        FOR i := 0 TO count - 1 DO IF ~hunts[i].over THEN X.Arrange(hunts[i].call, events, millis) END END;
+        IF ~X.Sleep(events, millis) THEN
+          FOR i := 0 TO count - 1 DO IF ~hunts[i].over THEN X.Stop(hunts[i].call, events, Failed) END END
+        END
+      END
+    UNTIL ended;
+    X.Close(events)
+  END
+END Pursue;
+
+(* ---- Addresses ---- *)
+
+PROCEDURE AddressOf(h: Hunt; r: M.Record; VAR address: IP.Address);
+VAR octets: IP.Octets; family: INTEGER;
+BEGIN
+  ASSERT(Bytes.Copy(h.call.wire, r.data.start, r.data.count, octets, 0));
+  IF r.type = A THEN family := IP.IPv4 ELSE family := IP.IPv6 END;
+  ASSERT(IP.FromOctets(family, octets, address))
+END AddressOf;
+
+(* Add what the hunt has found. *)
+PROCEDURE Gather(h: Hunt; VAR addresses: Addresses): INTEGER;
+VAR reader: M.Reader; r: M.Record; status: INTEGER;
+BEGIN
+  status := h.status;
+  IF status = Ok THEN
+    ASSERT(M.Open(reader, h.call.wire, h.call.used, h.call.question) = M.Ok);
+    WHILE (status = Ok) & (M.NextAnswer(reader, h.call.wire, h.final, r) = M.Ok) DO
+      IF addresses.count = MaxAddresses THEN status := TooLarge
+      ELSE AddressOf(h, r, addresses.items[addresses.count]); INC(addresses.count)
+      END
+    END
+  END
+RETURN status
+END Gather;
+
+PROCEDURE One(s: Session; name: M.Name; type: INTEGER; VAR addresses: Addresses): INTEGER;
+VAR hunts: ARRAY 1 OF Hunt;
+BEGIN Begin(s, hunts[0], name, type); Pursue(s, hunts, 1)
+RETURN Gather(hunts[0], addresses)
+END One;
+
+PROCEDURE Known(status: INTEGER): BOOLEAN;
+RETURN (status = Ok) OR (status = NoRecord) OR (status = NoName)
+END Known;
+
+PROCEDURE Both(s: Session; name: M.Name; VAR addresses: Addresses): INTEGER;
+VAR hunts: ARRAY 2 OF Hunt; four, six, status: INTEGER;   (* LIMITS.md#two-families *)
+BEGIN
+  Begin(s, hunts[0], name, A); Begin(s, hunts[1], name, AAAA); Pursue(s, hunts, 2);   (* LIMITS.md#two-families *)
+  four := Gather(hunts[0], addresses);
+  IF Final(four) OR (four = TooLarge) THEN status := four
+  ELSE
+    six := Gather(hunts[1], addresses);
+    IF six = TooLarge THEN status := six
+    ELSIF addresses.count > 0 THEN status := Ok; addresses.complete := Known(four) & Known(six)
+    ELSIF four = NoRecord THEN status := six
+    ELSE status := four
+    END
+  END
+RETURN status
+END Both;
+
+PROCEDURE Include(text: STRING; family: INTEGER; VAR addresses: Addresses);
+VAR address: IP.Address;
+BEGIN
+  ASSERT(IP.Parse(text, address));
+  IF (family = 0) OR (family = IP.Family(address)) THEN
+    addresses.items[addresses.count] := address; INC(addresses.count)
+  END
+END Include;
+
+(** As Lookup, with settings of yours. If you name servers, only they are asked, and /etc/hosts is not read. *)
+PROCEDURE LookupWith*(host: STRING; settings: Settings; VAR addresses: Addresses): INTEGER;
+VAR s: Session; name: M.Name; result: Addresses; status: INTEGER; found: BOOLEAN;
+BEGIN
+  status := Prepare(settings, s); result.complete := TRUE;
+  IF status = Ok THEN
+    IF IsAddress(host, result.items[0]) THEN
+      IF (settings.family = 0) OR (settings.family = IP.Family(result.items[0])) THEN result.count := 1
+      ELSE status := NoRecord
+      END
+    ELSE
+      status := ParseName(host, name);
+      IF (status = Ok) & ~IsHost(host) THEN status := InvalidName END;
+      IF status # Ok THEN (* It is known already. *)
+      ELSIF Below(name, "localhost") THEN
+        Include(Loopback4, settings.family, result); Include(Loopback6, settings.family, result)
+      ELSE
+        IF s.own THEN status := NoName
+        ELSE status := H.Find(H.Path, host, settings.family, result.items, result.count)
+        END;
+        IF status = NoName THEN
+          status := Refusal(name, s.own); found := FALSE;
+          IF status = Ok THEN status := FindServers(s) END
+        ELSE found := TRUE
+        END;
+        IF found OR (status # Ok) THEN (* It is known already. *)
+        ELSIF settings.family = IP.IPv4 THEN status := One(s, name, A, result)
+        ELSIF settings.family = IP.IPv6 THEN status := One(s, name, AAAA, result)
+        ELSE status := Both(s, name, result)
+        END
+      END
+    END
+  END;
+  IF status = Ok THEN addresses := result END
+RETURN status
+END LookupWith;
+
+(** Turn a host name into addresses, with /etc/hosts and then the servers of the system. An address, also as
+   [::1], comes back as it is, and localhost and every name below it as 127.0.0.1 and ::1. Neither uses the
+   network. After every status except Ok addresses is unchanged. *)
+PROCEDURE Lookup*(host: STRING; VAR addresses: Addresses): INTEGER;
+VAR settings: Settings;
+BEGIN Defaults(settings)
+RETURN LookupWith(host, settings, addresses)
+END Lookup;
+
+(* ---- Other records ---- *)
+
+PROCEDURE Copy(h: Hunt; r: M.Record; VAR record: Record);
+VAR fresh: Record; part: ARRAY M.MaxMessage OF BYTE; used: INTEGER;
+BEGIN
+  record := fresh; record.type := r.type; record.ttl := r.ttl;
+  CASE r.type OF
+    A, AAAA: AddressOf(h, r, record.address)
+  | CNAME, NS, PTR, MX, SRV:
+      record.host := FormatName(r.target);
+      record.priority := r.priority; record.weight := r.weight; record.port := r.port
+  ELSE
+    ASSERT(M.CopyContent(h.call.wire, r, part, used) = M.Ok);
+    ASSERT(Managed.Freeze(part, used, record.data) = Managed.Ok)
+  END
+END Copy;
+
+(* Move the last record to its place by priority. Equal ones keep their order. *)
+PROCEDURE Settle(VAR answer: Answer);
+VAR last: Record; i: INTEGER;
+BEGIN
+  i := answer.count - 1; last := answer.records[i];
+  WHILE (i > 0) & (answer.records[i - 1].priority > last.priority) DO
+    answer.records[i] := answer.records[i - 1]; DEC(i)
+  END;
+  answer.records[i] := last
+END Settle;
+
+PROCEDURE Loopback(type: INTEGER; VAR answer: Answer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF type = A THEN ASSERT(IP.Parse(Loopback4, answer.records[0].address))
+  ELSIF type = AAAA THEN ASSERT(IP.Parse(Loopback6, answer.records[0].address))
+  ELSE status := NoRecord
+  END;
+  IF status = Ok THEN answer.records[0].type := type; answer.count := 1 END
+RETURN status
+END Loopback;
+
+(* The types that a record can have. The others are kinds of question, or belong to the protocol. *)
+PROCEDURE IsRecordType(type: INTEGER): BOOLEAN;
+RETURN (type >= 1) & (type <= 65535) & (type # 41) & ~((type >= 128) & (type <= 255))   (* LIMITS.md#fixed-by-the-standard *)
+END IsRecordType;
+
+(** As Query, with settings of yours. Any type of record from 1 to 65535 may be asked for, except 41 and 128 to 255,
+    which are no types of records. settings.family has no meaning here. *)
+PROCEDURE QueryWith*(name: STRING; type: INTEGER; settings: Settings; VAR answer: Answer): INTEGER;
+VAR s: Session; hunts: ARRAY 1 OF Hunt; result: Answer; reader: M.Reader; r: M.Record; asked: M.Name; address: IP.Address;
+    status: INTEGER;
+BEGIN
+  status := Prepare(settings, s);
+  IF (status = Ok) & ~IsRecordType(type) THEN status := InvalidRange END;
+  IF status = Ok THEN status := ParseName(name, asked) END;
+  IF (status = Ok) & IsAddress(name, address) THEN status := InvalidName END;
+  IF status # Ok THEN (* It is known already. *)
+  ELSIF Below(asked, "localhost") THEN
+    result.name := FormatName(asked); status := Loopback(type, result)
+  ELSE
+    status := Refusal(asked, s.own);
+    IF status = Ok THEN status := FindServers(s) END;
+    IF status = Ok THEN Begin(s, hunts[0], asked, type); Pursue(s, hunts, 1); status := hunts[0].status END;
+    IF status = Ok THEN
+      ASSERT(M.Open(reader, hunts[0].call.wire, hunts[0].call.used, hunts[0].call.question) = M.Ok);
+      result.name := FormatName(hunts[0].final);
+      WHILE (status = Ok) & (M.NextAnswer(reader, hunts[0].call.wire, hunts[0].final, r) = M.Ok) DO
+        IF result.count = MaxRecords THEN status := TooLarge
+        ELSE Copy(hunts[0], r, result.records[result.count]); INC(result.count); Settle(result)
+        END
+      END
+    END
+  END;
+  IF status = Ok THEN answer := result END
+RETURN status
+END QueryWith;
+
+(** Ask the servers of the system for records of one type, such as DNS.MX. /etc/hosts is not read. Aliases are
+    followed, except when you ask for CNAME itself. After Ok there is at least one record, and MX and SRV records
+    stand in the order of their priority. After every other status answer is unchanged.
+    Names in answers come from the network. They are printable ASCII, and may still not be host names. *)
+PROCEDURE Query*(name: STRING; type: INTEGER; VAR answer: Answer): INTEGER;
+VAR settings: Settings;
+BEGIN Defaults(settings)
+RETURN QueryWith(name, type, settings, answer)
+END Query;
+
+(** The text of a TXT record, its pieces joined. NotText: it is no TXT record, or not UTF-8. *)
+PROCEDURE AsText*(record: Record; VAR text: STRING): INTEGER;
+VAR joined: ARRAY M.MaxMessage OF BYTE; part, all: Bytes.Range; at, status, fault: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (record.type = TXT) & (LEN(record.data) > 0) & (LEN(record.data) <= LEN(joined));
+  at := 0; all.start := 0; all.count := 0;
+  WHILE ok & (at < LEN(record.data)) DO
+    part.start := at + 1; part.count := record.data[at]; ok := part.count < LEN(record.data) - at;
+    IF ok THEN
+      ASSERT(Managed.CopyFrom(record.data, part, joined, all.count));
+      INC(all.count, part.count); INC(at, part.count + 1)
+    END
+  END;
+  IF ok & (T.DecodeField(joined, all, text, fault) = 0) THEN status := Ok ELSE status := NotText END
+RETURN status
+END AsText;
+
+(** The name that holds the PTR record of an address: 192.0.2.1 has 1.2.0.192.in-addr.arpa. *)
+PROCEDURE ReverseName*(address: IP.Address): STRING;
+VAR octets: IP.Octets; name: STRING; i: INTEGER;
+BEGIN
+  IP.ToOctets(address, octets);
+  IF IP.Family(address) = IP.IPv4 THEN
+    FOR i := 3 TO 0 BY -1 DO name := name + (T.FromInt(octets[i]) + ".") END;
+    name := name + "in-addr.arpa"
+  ELSE
+    FOR i := 15 TO 0 BY -1 DO
+      name := name + (T.FromIntBase(octets[i] MOD 16, 16) + "." + T.FromIntBase(octets[i] DIV 16, 16) + ".")
+    END;
+    name := name + "ip6.arpa"
+  END
+RETURN name
+END ReverseName;
+
+(** A short sentence in English for a status, also for those of DNS.Message. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "The operation succeeded."
+  | InvalidRange: text := "A setting, a server or the record type is not allowed."
+  | InvalidName: text := "This is not a valid name."
+  | NotASCII: text := "The name has letters outside ASCII. International names are not supported."
+  | LocalOnly: text := "Names ending in .local belong to multicast DNS, which is not supported."
+  | NoServers: text := "The system names no DNS server that can be used."
+  | NoName: text := "The name does not exist."
+  | NoRecord: text := "The name exists, but it has no record of this type."
+  | ServerFailure: text := "The DNS server could not or would not answer."
+  | Corrupt: text := "The DNS server sent a malformed answer."
+  | TimedOut: text := "No DNS server answered in time."
+  | Unreachable: text := "No DNS server could be reached."
+  | AliasLoop: text := "The aliases of the name lead to no end."
+  | TooLarge: text := "There are more records than the result can hold."
+  | NoRandom: text := "The system has no working source of random numbers."
+  | Failed: text := "The system refused a request."
+  | NotText: text := "The record holds no UTF-8 text."
+  | HostsUnreadable: text := "The file /etc/hosts exists but cannot be read, so no server was asked."
+  | S.NoSpace: text := "The array is too small."
+  | S.Done: text := "There are no more records."
+  | S.Mismatch: text := "The message does not answer this question."
+  | S.Truncated: text := "The answer was cut short. Ask again over TCP."
+  | S.Alias: text := "The name is an alias. Ask for the name it leads to."
+  ELSE text := "Unknown DNS status."
+  END
+RETURN text
+END Describe;
+END DNS.

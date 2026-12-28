@@ -1,0 +1,213 @@
+MODULE Oracle;
+(* A second decoder of DNS messages, and one number for all that it says about a message. It was written from
+   RFC 1035 (messages, names, compression), RFC 2181 (section 8, TTLs), RFC 2308 (section 2.2, answers without
+   data), RFC 2782 (SRV) and RFC 3596 (AAAA), and shares nothing with the library: it copies every name out,
+   keeps all records, and looks for the answer afterwards. *)
+
+CONST A = 1; NS = 2; CNAME = 5; SOA = 6; PTR = 12; MX = 15; TXT = 16; AAAA = 28; SRV = 33;
+      Ok = 0; NoName = 6; NoRecord = 7; ServerFailure = 8; Corrupt = 9; AliasLoop = 12; Done = 18; Mismatch = 19;
+      Truncated = 20; Alias = 21;      (* as in DNS.Internal.Status *)
+      Most = 1000; Statuses* = 22;
+
+TYPE Name* = RECORD size*: INTEGER; bytes*: ARRAY 256 OF BYTE END;   (* as it travels, uncompressed *)
+     Record = RECORD section, type, class: INTEGER; owner, target: Name END;
+
+VAR sum*: INTEGER; reached*: ARRAY Statuses OF INTEGER;   (* how often a message was judged so *)
+    records: ARRAY Most OF Record; count: INTEGER;
+
+PROCEDURE Add(n: INTEGER);
+BEGIN sum := (sum * 16777619 + n + 1) MOD 4294967296
+END Add;
+
+PROCEDURE AddRange(m: ARRAY OF BYTE; at, stop: INTEGER);
+BEGIN WHILE at < stop DO Add(m[at]); INC(at) END
+END AddRange;
+
+PROCEDURE AddName(name: Name);
+BEGIN Add(name.size); AddRange(name.bytes, 0, name.size)
+END AddName;
+
+PROCEDURE Word(m: ARRAY OF BYTE; at: INTEGER): INTEGER;
+RETURN m[at] * 256 + m[at + 1]
+END Word;
+
+PROCEDURE Lower(b: INTEGER): INTEGER;
+BEGIN IF (b >= 65) & (b <= 90) THEN INC(b, 32) END
+RETURN b
+END Lower;
+
+PROCEDURE Same(a, b: Name): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  IF a.size = b.size THEN
+    WHILE (i < a.size) & (Lower(a.bytes[i]) = Lower(b.bytes[i])) DO INC(i) END
+  END
+RETURN (a.size = b.size) & (i = a.size)
+END Same;
+
+(* The name at at, which moves to where the reader goes on. *)
+PROCEDURE TakeName(m: ARRAY OF BYTE; VAR at: INTEGER; limit: INTEGER; VAR name: Name): BOOLEAN;
+VAR here, start, back, jumps, n, i, target: INTEGER; ok, over: BOOLEAN; fresh: Name;
+BEGIN
+  here := at; start := at; back := -1; jumps := 0; ok := TRUE; over := FALSE; name := fresh;
+  WHILE ok & ~over DO
+    IF here >= limit THEN ok := FALSE
+    ELSE
+      n := m[here];
+      IF n >= 192 THEN
+        IF here + 1 >= limit THEN ok := FALSE
+        ELSE
+          target := Word(m, here) - 49152; INC(jumps);
+          IF back < 0 THEN back := here + 2 END;
+          ok := (jumps <= 127) & (target < start); here := target; start := target   (* only to a prior place *)
+        END
+      ELSIF n >= 64 THEN ok := FALSE
+      ELSIF (here + 1 + n > limit) OR (name.size + 1 + n > 255) THEN ok := FALSE
+      ELSE
+        FOR i := here TO here + n DO name.bytes[name.size] := m[i]; INC(name.size) END;
+        INC(here, 1 + n); over := n = 0
+      END
+    END
+  END;
+  IF ok THEN IF back < 0 THEN at := here ELSE at := back END END
+RETURN ok
+END TakeName;
+
+(* The content must fit its type exactly. Adds the names and numbers in it to the sum. *)
+PROCEDURE TakeContent(m: ARRAY OF BYTE; at, stop: INTEGER; VAR r: Record; VAR first, second: Name;
+                      VAR numbers: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; size: INTEGER;
+BEGIN
+  ok := TRUE; size := stop - at; numbers := 0;
+  IF r.type = A THEN ok := size = 4
+  ELSIF r.type = AAAA THEN ok := size = 16
+  ELSIF (r.type = CNAME) OR (r.type = NS) OR (r.type = PTR) THEN ok := TakeName(m, at, stop, r.target) & (at = stop)
+  ELSIF r.type = MX THEN
+    numbers := 1; ok := size >= 3;
+    IF ok THEN INC(at, 2); ok := TakeName(m, at, stop, r.target) & (at = stop) END
+  ELSIF r.type = SRV THEN
+    numbers := 3; ok := size >= 7;
+    IF ok THEN INC(at, 6); ok := TakeName(m, at, stop, r.target) & (at = stop) END
+  ELSIF r.type = SOA THEN ok := TakeName(m, at, stop, first) & TakeName(m, at, stop, second) & (stop - at = 20)
+  ELSIF r.type = TXT THEN
+    ok := size > 0;
+    WHILE at < stop DO INC(at, 1 + m[at]) END;
+    ok := ok & (at = stop)
+  END
+RETURN ok
+END TakeContent;
+
+PROCEDURE TakeRecord(m: ARRAY OF BYTE; used: INTEGER; VAR at: INTEGER; section: INTEGER): BOOLEAN;
+VAR r: Record; first, second: Name; ttl, size, stop, numbers, i: INTEGER; ok: BOOLEAN;
+BEGIN
+  r.section := section; ok := TakeName(m, at, used, r.owner) & (at + 10 <= used);
+  IF ok THEN
+    r.type := Word(m, at); r.class := Word(m, at + 2); ttl := Word(m, at + 4) * 65536 + Word(m, at + 6); size := Word(m, at + 8);
+    INC(at, 10); stop := at + size; ok := stop <= used; numbers := 0;
+    IF ttl > 2147483647 THEN ttl := 0 END;
+    IF ok & (r.class = 1) THEN ok := TakeContent(m, at, stop, r, first, second, numbers) END
+  END;
+  IF ok THEN
+    Add(section); Add(r.type); Add(r.class); Add(ttl); Add(at); Add(size); AddName(r.owner); AddName(r.target);
+    FOR i := 0 TO numbers - 1 DO Add(Word(m, at + 2 * i)) END;
+    IF (r.type = SOA) & (r.class = 1) THEN
+      Add(first.size + second.size + 20); AddRange(first.bytes, 0, first.size); AddRange(second.bytes, 0, second.size);
+      AddRange(m, stop - 20, stop)
+    ELSIF r.type = SOA THEN Add(size); AddRange(m, at, stop)
+    END;
+    records[count] := r; INC(count); at := stop
+  END
+RETURN ok
+END TakeRecord;
+
+(* The first alias of name, or the fact that name has what was asked for. *)
+PROCEDURE Seek(name: Name; type: INTEGER; VAR found, alias: BOOLEAN; VAR target: Name);
+VAR i: INTEGER;
+BEGIN
+  found := FALSE; alias := FALSE;
+  FOR i := 0 TO count - 1 DO
+    IF (records[i].section = 1) & (records[i].class = 1) & Same(records[i].owner, name) THEN
+      IF records[i].type = type THEN found := TRUE END;
+      IF (records[i].type = CNAME) & ~alias THEN alias := TRUE; target := records[i].target END
+    END
+  END
+END Seek;
+
+PROCEDURE Above(type: INTEGER): BOOLEAN;
+VAR i: INTEGER; there: BOOLEAN;
+BEGIN
+  there := FALSE;
+  FOR i := 0 TO count - 1 DO there := there OR (records[i].section = 2) & (records[i].class = 1) & (records[i].type = type) END
+RETURN there
+END Above;
+
+PROCEDURE Follow(type, code: INTEGER; authoritative: BOOLEAN; VAR name: Name; VAR hops: INTEGER): INTEGER;
+VAR status: INTEGER; found, alias: BOOLEAN; target: Name;
+BEGIN
+  hops := 0;
+  IF code = 3 THEN status := NoName
+  ELSIF code # 0 THEN status := ServerFailure
+  ELSE
+    REPEAT
+      Seek(name, type, found, alias, target);
+      IF ~found & alias THEN name := target; INC(hops) END
+    UNTIL found OR ~alias OR (hops > 16);
+    IF found THEN status := Ok
+    ELSIF hops > 16 THEN status := AliasLoop
+    ELSIF Above(SOA) THEN status := NoRecord
+    ELSIF hops > 0 THEN status := Alias
+    ELSIF Above(NS) & ~authoritative THEN status := ServerFailure
+    ELSE status := NoRecord
+    END;
+    IF (status # Ok) & (status # Alias) THEN hops := 0 END
+  END
+RETURN status
+END Follow;
+
+(* Add everything to sum. question is the name asked for, with this id and type. *)
+PROCEDURE Judge*(m: ARRAY OF BYTE; used, id, type: INTEGER; question: Name);
+VAR name: Name; at, flags, status, hops, section, i, end: INTEGER; bare: BOOLEAN;
+BEGIN
+  bare := FALSE;
+  count := 0; hops := 0; at := 12; status := Mismatch; flags := 0;
+  IF used >= 12 THEN
+    flags := Word(m, 2);
+    IF (Word(m, 0) = id) & (flags >= 32768) & (flags DIV 2048 MOD 16 = 0) & (Word(m, 4) = 1) THEN
+      IF TakeName(m, at, used, name) THEN
+        IF at + 4 <= used THEN
+          IF Same(name, question) & (Word(m, at) = type) & (Word(m, at + 2) = 1) THEN status := Ok END
+        END
+      END
+    END;
+    (* An error without question or records, and nothing behind the head. It may not say that a name does not exist. *)
+    bare := (used = 12) & (Word(m, 0) = id) & (flags >= 32768) & (flags DIV 2048 MOD 16 = 0) & (flags MOD 16 # 0) & (flags MOD 16 # 3);
+    FOR i := 4 TO 11 DO bare := bare & (m[i] = 0) END;
+    IF bare THEN status := Ok END
+  END;
+  IF (status = Ok) & ~bare THEN
+    INC(at, 4);
+    IF flags DIV 512 MOD 2 = 1 THEN status := Truncated
+    ELSIF (Word(m, 6) + Word(m, 8) + Word(m, 10)) * 11 > used - at THEN status := Corrupt
+    END
+  END;
+  Add(status);
+  IF status = Ok THEN
+    end := Done;
+    FOR section := 1 TO 3 DO
+      FOR i := 1 TO Word(m, 4 + 2 * section) DO
+        IF end = Done THEN IF ~TakeRecord(m, used, at, section) THEN end := Corrupt END END
+      END
+    END;
+    Add(end); Add(flags MOD 16); name := question;
+    IF end = Corrupt THEN status := Corrupt
+    ELSE status := Follow(type, flags MOD 16, flags DIV 1024 MOD 2 = 1, name, hops)
+    END
+  END;
+  Add(status); Add(hops); INC(reached[status]);
+  IF (status = Ok) OR (status = Alias) THEN AddName(name) END
+END Judge;
+
+PROCEDURE Start*;
+BEGIN sum := 7
+END Start;
+END Oracle.

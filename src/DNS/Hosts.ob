@@ -1,0 +1,95 @@
+(** The addresses that a file such as /etc/hosts gives to a host name. *)
+MODULE DNS.Hosts;
+IMPORT Files := IO.Files, IO, IP := Net.IP, S := DNS.Internal.Status;
+
+CONST
+  (** The hosts file of the system. *)
+  Path* = "/etc/hosts";
+  MaxAddress = 64;   (* LIMITS.md#text-of-an-address *)
+
+  (* Where in its line the search is. *)
+  Before = 0; InAddress = 1; Between = 2; InName = 3; Done = 4;
+
+(** Search the file at path for the lines that have this name, and take their addresses in the order of the file.
+   family is IP.IPv4, IP.IPv6 or 0 for both. The case of letters makes no difference, and neither does a dot at
+   the end. An address that cannot be used, such as fe80::1%lo0 or 192.0.2.300, is left out. The file and its lines may
+   have any length: it is read piece by piece, and nothing of it is kept. It is read to its end, whatever time that takes.
+
+   NoName: the name does not stand there, or there is no such file. NoRecord: it stands there, but only with
+   addresses of the other family or with none that can be used. TooLarge: it has more addresses than the array holds. HostsUnreadable: there is
+   a file, but it cannot be read, or not to its end, so nobody knows what it says. After every status except Ok
+   count is 0. *)
+PROCEDURE Find*(path, name: STRING; family: INTEGER; VAR addresses: ARRAY OF IP.Address; VAR count: INTEGER): INTEGER;
+VAR file: Files.File; block: ARRAY 16384 OF BYTE; address: ARRAY MaxAddress OF BYTE;   (* LIMITS.md#piece-of-the-hosts-file *)
+    place, used, at, size, status, code, n, i, ignored: INTEGER; same, dotted: BOOLEAN;
+
+  PROCEDURE Lower(c: INTEGER): INTEGER;
+  BEGIN
+    IF (c >= 65) & (c <= 90) THEN INC(c, 32) END
+  RETURN c
+  END Lower;
+
+  (* The line has the name. *)
+  PROCEDURE Take;
+  VAR text: STRING; found: IP.Address; k: INTEGER;
+  BEGIN
+    IF status = S.NoName THEN status := S.NoRecord END;   (* It stands there, whatever its address is worth. *)
+    IF used <= MaxAddress THEN
+      FOR k := 0 TO used - 1 DO text := text + STR(CHR(address[k])) END;
+      IF ~IP.Parse(text, found) OR (family # 0) & (family # IP.Family(found)) THEN (* Nothing of use here. *)
+      ELSIF count = LEN(addresses) THEN status := S.TooLarge
+      ELSE addresses[count] := found; INC(count); status := S.Ok
+      END
+    END
+  END Take;
+
+  (* One more byte of a name, which may end in a dot that the name asked for does not have. *)
+  PROCEDURE Compare(b: INTEGER);
+  BEGIN
+    IF at < size THEN same := Lower(b) = Lower(ORD(name[at])); INC(at)
+    ELSE same := (b = 46) & ~dotted; dotted := TRUE
+    END
+  END Compare;
+
+  PROCEDURE Step(b: INTEGER);
+  BEGIN
+    IF (b = 10) OR (b = 13) OR (b = 35) OR (b = 32) OR (b = 9) THEN   (* The end of a word, if one was there. *)
+      IF place = InAddress THEN place := Between
+      ELSIF place = InName THEN
+        IF same & (at = size) THEN Take; place := Done ELSE place := Between END
+      END;
+      IF b = 35 THEN place := Done ELSIF (b = 10) OR (b = 13) THEN place := Before END
+    ELSIF place = InName THEN IF same THEN Compare(b) END
+    ELSIF place = Between THEN place := InName; at := 0; dotted := FALSE; Compare(b)
+    ELSIF place # Done THEN
+      IF place = Before THEN place := InAddress; used := 0 END;
+      IF used < MaxAddress THEN address[used] := b END;
+      IF used <= MaxAddress THEN INC(used) END
+    END
+  END Step;
+
+BEGIN
+  count := 0; status := S.NoName; place := Before; size := LEN(name);
+  IF size > 1 THEN IF name[size - 1] = "." THEN DEC(size) END END;
+  IF size = 0 THEN (* No line has it. *)
+  ELSIF Files.OpenRead(file, path) # IO.Ok THEN
+    IF Files.Reason(file) # Files.Missing THEN status := S.HostsUnreadable END
+  ELSE
+    REPEAT
+      code := Files.ReadSome(file, block, 0, LEN(block), n); i := 0;
+      WHILE (i < n) & (status # S.TooLarge) DO
+        Step(block[i]); INC(i);
+        IF (place = Done) OR (place = InName) & ~same THEN   (* The rest of a word that does not matter. *)
+          WHILE (i < n) & (block[i] > 35) DO INC(i) END
+        END
+      END
+    UNTIL (code # IO.Ok) OR (status = S.TooLarge);
+    IF code = IO.End THEN Step(10)                       (* The last line may have no end. *)
+    ELSIF code # IO.Ok THEN status := S.HostsUnreadable
+    END;
+    ignored := Files.Close(file)                         (* All of it has been read by now. *)
+  END;
+  IF status # S.Ok THEN count := 0 END
+RETURN status
+END Find;
+END DNS.Hosts.
