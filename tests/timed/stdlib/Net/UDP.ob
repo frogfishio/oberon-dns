@@ -28,6 +28,11 @@ BEGIN
   plans[planned].bare := bare; INC(planned)
 END Refuse;
 
+(* server says after so many milliseconds that the answer is too long for UDP. *)
+PROCEDURE Shorten*(server: STRING; after: INTEGER);
+BEGIN Refuse(server, 8380H, FALSE); plans[planned - 1].after := after
+END Shorten;
+
 PROCEDURE Bind*(VAR socket: Socket; local: IP.Endpoint): INTEGER;
 BEGIN ASSERT(~socket.open & (IP.Port(local) = 0)); socket.open := TRUE; socket.answered := FALSE; socket.size := 0; INC(opened)
 RETURN IO.Ok

@@ -2,22 +2,24 @@ MODULE Net.TCP;
 (* FOR TESTS ONLY. In place of real connections, and with the clock of the test. Every address takes a connection, refuses it or
    never answers, as the test has said. The clock moves only while somebody waits, so a time does not depend on the computer. Whoever
    asks again and again without waiting needs time too: a millisecond for every ten waits of no length.
-   tests/run.sh lets the library take its time from Now and wait with Wait. *)
+   Bytes that are sent over a connection get lost, and none ever come back, but for Line from a server that resets.
+   tests/run.sh lets the library take its time from Now, wait with Wait, and open and close its events with OpenEvents and CloseEvents. *)
 IMPORT IP := Net.IP, IO, Text, Time;
 
 CONST Busy* = IO.Busy; Takes* = 1; Refuses* = 2; Hangs* = 3; Fails* = 4;   (* Fails: already when it is called *)
+      Resets* = 5; Line* = "421 come back later\r\n";   (* takes the connection, says Line and resets it, as macOS shows it: Finish is Ok, and SetNoDelay fails *)
       Most = 16; Never = 1000000000;
 
 TYPE Stream* = RECORD open: BOOLEAN; attempt: INTEGER END;
      Plan = RECORD address: STRING; does, after: INTEGER END;
-     Attempt = RECORD address: STRING; does, port, begun, ended, ready: INTEGER; watched: BOOLEAN END;
+     Attempt = RECORD address: STRING; does, port, begun, ended, ready, watched, said: INTEGER END;
 
-VAR now*, opened*: INTEGER;   (* milliseconds since Reset, and streams that are open *)
+VAR now*, opened*, events*, waits*: INTEGER;   (* milliseconds since Reset, streams that are open, events that are open, and calls of Wait *)
     clock: Time.Clock; idle, planned, tried: INTEGER; plans, noPlans: ARRAY Most OF Plan; attempts, none: ARRAY Most OF Attempt;
 
 PROCEDURE Reset*;
 VAR stamp: Time.Timestamp;
-BEGIN Time.Simulate(clock, stamp); now := 0; opened := 0; idle := 0; planned := 0; tried := 0; plans := noPlans; attempts := none
+BEGIN Time.Simulate(clock, stamp); now := 0; opened := 0; events := 0; waits := 0; idle := 0; planned := 0; tried := 0; plans := noPlans; attempts := none
 END Reset;
 
 PROCEDURE Now*(VAR instant: Time.Instant);
@@ -39,13 +41,29 @@ BEGIN
 RETURN text
 END Tried;
 
+(* How long the attempt with this number lasted. *)
+PROCEDURE Lasted*(i: INTEGER): INTEGER;
+BEGIN ASSERT(i < tried)
+RETURN attempts[i].ended - attempts[i].begun
+END Lasted;
+
+PROCEDURE OpenEvents*(): INTEGER;
+BEGIN INC(events)
+RETURN 0
+END OpenEvents;
+
+PROCEDURE CloseEvents*(): INTEGER;
+BEGIN ASSERT(events > 0); DEC(events)
+RETURN 0
+END CloseEvents;
+
 (* Wait until a watched stream is ready, but no longer than millis. *)
 PROCEDURE Wait*(millis: INTEGER): INTEGER;
 VAR i, until, status: INTEGER; step: Time.Duration;
 BEGIN
-  ASSERT(millis >= 0); until := now + millis; status := IO.WouldBlock;
+  ASSERT((millis >= 0) & (events > 0)); INC(waits); until := now + millis; status := IO.WouldBlock;
   FOR i := 0 TO tried - 1 DO
-    IF attempts[i].watched & (attempts[i].ready <= until) THEN
+    IF ODD(attempts[i].watched DIV 2) & (attempts[i].ready <= until) THEN
       status := IO.Ok; until := attempts[i].ready; IF until < now THEN until := now END
     END
   END;
@@ -63,7 +81,7 @@ VAR status: INTEGER;
 BEGIN
   status := IO.Closed;
   IF stream.open THEN
-    status := IO.Ok; stream.open := FALSE; DEC(opened); ASSERT(~attempts[stream.attempt].watched); attempts[stream.attempt].ended := now
+    status := IO.Ok; stream.open := FALSE; DEC(opened); ASSERT(attempts[stream.attempt].watched = 0); attempts[stream.attempt].ended := now
   END
 RETURN status
 END Close;
@@ -92,30 +110,39 @@ VAR status: INTEGER;
 BEGIN
   ASSERT(stream.open);
   IF now < attempts[stream.attempt].ready THEN status := IO.WouldBlock
-  ELSIF attempts[stream.attempt].does = Takes THEN status := IO.Ok; attempts[stream.attempt].ended := now
+  ELSIF (attempts[stream.attempt].does = Takes) OR (attempts[stream.attempt].does = Resets) THEN status := IO.Ok; attempts[stream.attempt].ended := now
   ELSE status := IO.Failed
   END
 RETURN status
 END Finish;
 
 PROCEDURE SetNoDelay*(VAR stream: Stream; enabled: BOOLEAN): INTEGER;
-BEGIN ASSERT(stream.open & enabled)
-RETURN IO.Ok
+VAR status: INTEGER;
+BEGIN
+  ASSERT(stream.open & enabled); status := IO.Ok; IF attempts[stream.attempt].does = Resets THEN status := IO.Failed END
+RETURN status
 END SetNoDelay;
 
-PROCEDURE Look*(VAR stream: Stream; watched: BOOLEAN): INTEGER;
+(* What the events look for: 0 for nothing, 1 for bytes to read, 2 for room to write. *)
+PROCEDURE Look*(VAR stream: Stream; watched: INTEGER): INTEGER;
 BEGIN ASSERT(stream.open & (attempts[stream.attempt].watched # watched)); attempts[stream.attempt].watched := watched
 RETURN IO.Ok
 END Look;
 
-(* Nothing travels over these connections. *)
 PROCEDURE ReadSome*(VAR stream: Stream; VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
-BEGIN ASSERT(FALSE)
-RETURN IO.Failed
+VAR status, said: INTEGER;
+BEGIN
+  ASSERT(stream.open & (count > 0)); n := 0; status := IO.WouldBlock;
+  IF attempts[stream.attempt].does = Resets THEN
+    said := attempts[stream.attempt].said; status := IO.Failed;
+    WHILE (n < count) & (said < LEN(Line)) DO dst[start + n] := ORD(Line[said]); INC(n); INC(said); status := IO.Ok END;
+    attempts[stream.attempt].said := said
+  END
+RETURN status
 END ReadSome;
 
 PROCEDURE WriteSome*(VAR stream: Stream; src: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
-BEGIN ASSERT(FALSE)
-RETURN IO.Failed
+BEGIN ASSERT(stream.open & (count > 0)); n := count
+RETURN IO.Ok
 END WriteSome;
 END Net.TCP.

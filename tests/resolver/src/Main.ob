@@ -104,11 +104,17 @@ END Families;
 
 (* ---- Dial ---- *)
 
-PROCEDURE Listening(VAR server: TCP.Listener; at: STRING; VAR port: INTEGER);
-VAR here: IP.Endpoint;
+(* FALSE: somebody else has this port. The system picks one that is free if port is 0. *)
+PROCEDURE Free(VAR server: TCP.Listener; at: STRING; VAR port: INTEGER): BOOLEAN;
+VAR here: IP.Endpoint; ok: BOOLEAN;
 BEGIN
-  ASSERT(IP.ParseEndpoint(at + ":" + Text.FromInt(port), here)); ASSERT(TCP.Listen(server, here, 8) = IO.Ok);
-  ASSERT(TCP.Port(server, port) = IO.Ok)
+  ASSERT(IP.ParseEndpoint(at + ":" + Text.FromInt(port), here)); ok := TCP.Listen(server, here, 8) = IO.Ok;
+  IF ok THEN ASSERT(TCP.Port(server, port) = IO.Ok) END
+RETURN ok
+END Free;
+
+PROCEDURE Listening(VAR server: TCP.Listener; at: STRING; VAR port: INTEGER);
+BEGIN port := 0; ASSERT(Free(server, at, port))
 END Listening;
 
 (* So many connections have come to server, and no more. *)
@@ -137,8 +143,42 @@ BEGIN
   Is("7f00::1", FALSE); Is("1::ffff:127.0.0.1", FALSE)
 END Local;
 
+(* An address that refuses, for certain: a connection keeps its port when its listener is closed. So nobody listens there, and the system gives the
+   port to nobody else. *)
+PROCEDURE Refusals;
+VAR o: Dial.Options; got: Dial.Report; six: TCP.Listener; stream, mine, theirs: TCP.Stream; port, seen, tries: INTEGER;
+
+  PROCEDURE Take(VAR server: TCP.Listener; VAR stream: TCP.Stream);
+  VAR code, waits: INTEGER;
+  BEGIN
+    waits := 0; code := TCP.Accept(server, stream);
+    WHILE (code = IO.WouldBlock) & (waits < 10000) DO R.Pause(1); INC(waits); code := TCP.Accept(server, stream) END;
+    ASSERT(code = IO.Ok)
+  END Take;
+
+  PROCEDURE Hang(VAR a, b: TCP.Stream);
+  BEGIN ASSERT((TCP.Close(a) = IO.Ok) & (TCP.Close(b) = IO.Ok))
+  END Hang;
+
+  PROCEDURE Hold;
+  VAR four: TCP.Listener; other: TCP.Stream;
+  BEGIN
+    Listening(four, "127.0.0.1", port); ASSERT(Dial.Connect(mine, "127.0.0.1", port, o, got) = Dial.Ok); Take(four, theirs);
+    (* 0.0.0.0 leads here too, but does not count as this machine. *)
+    ASSERT(Dial.Connect(stream, "0.0.0.0", port, o, got) = Dial.Ok); ASSERT(~got.loopback); Take(four, other); Hang(stream, other);
+    ASSERT(TCP.CloseListener(four) = IO.Ok)
+  END Hold;
+
+BEGIN
+  Dial.Defaults(o); o.millis := 60000; Hold; tries := 1;
+  WHILE ~Free(six, "[::1]", port) DO Hang(mine, theirs); ASSERT(tries < 20); INC(tries); Hold END;
+  ASSERT(Dial.Connect(stream, "127.0.0.1", port, o, got) = Dial.NoConnection); ASSERT((got.found = 1) & (TCP.LocalPort(stream, seen) # IO.Ok));
+  ASSERT(Dial.Connect(stream, "localhost", port, o, got) = Dial.Ok); ASSERT((got.found = 2) & got.loopback & (IP.Format(got.address) = "::1"));
+  ASSERT(TCP.Close(stream) = IO.Ok); ASSERT(Came(six, 1)); ASSERT(TCP.CloseListener(six) = IO.Ok); Hang(mine, theirs)
+END Refusals;
+
 (* Real connections, and only to addresses where this program itself listens or that nobody has: any other port of this computer may belong to another
-   program at any time. What needs an address that refuses, and all that is about times, is in tests/timed. *)
+   program at any time. All that is about times is in tests/timed. *)
 PROCEDURE Connections;
 VAR o: Dial.Options; got: Dial.Report; four, six: TCP.Listener; stream: TCP.Stream; at4, at6, hangs, seen: INTEGER;
 
@@ -149,7 +189,7 @@ VAR o: Dial.Options; got: Dial.Report; four, six: TCP.Listener; stream: TCP.Stre
   END Works;
 
 BEGIN
-  at4 := 0; Listening(four, "127.0.0.1", at4); at6 := 0; Listening(six, "[::1]", at6); Dial.Defaults(o);
+  Listening(four, "127.0.0.1", at4); Listening(six, "[::1]", at6); Dial.Defaults(o);
   Works("127.0.0.1", at4, "127.0.0.1"); Works("localhost", at4, "127.0.0.1"); Works("::1", at6, "::1"); Works("[::1]", at6, "::1");
   Launch(S.Here); o.lookup := settings; o.millis := 60000; Works(Host, at4, "127.0.0.1"); Over;
   Silent.Begin(hangs); o.millis := 700; Time.Now(clock, begun);
@@ -346,7 +386,7 @@ BEGIN
     ASSERT(Process.ProgramName(program) = Process.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:0", here));
     ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); ASSERT(TCP.Port(listener, number) = IO.Ok);
     control := Text.FromInt(number);
-    Configuration; HostsFile; Addresses; Families; Local; Connections; Trust; Deadlines; Failures; Kinds;
+    Configuration; HostsFile; Addresses; Families; Local; Connections; Refusals; Trust; Deadlines; Failures; Kinds;
     ASSERT(TCP.CloseListener(listener) = IO.Ok)
   END
 RETURN 0 END main;

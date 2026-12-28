@@ -1,6 +1,6 @@
 [package]
 name = "@oberon/dns"
-version = "1.0.0"
+version = "1.0.1"
 dialect = "oberon/07z"
 encoding = "source/utf8"
 description = "Host names to IPv4 and IPv6 addresses in one call, other DNS records, and a heap-free message core."

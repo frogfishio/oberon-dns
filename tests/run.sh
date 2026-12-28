@@ -29,10 +29,11 @@ scripted|timed)
 esac
 case $name in
 timed)
-  # The library takes its time from the clock of the test, and waits by moving it on.
-  sed -e 's/Time\.Now(clock, now)/TCP.Now(now)/' -e 's/N\.FromHost(E\.Wait(events\.handle, millis, key, flags))/TCP.Wait(millis)/' src/DNS/Internal/Exchange.ob > new
+  # The library takes its time from the clock of the test, and waits by moving it on. The test counts the events that it opens.
+  sed -e 's/Time\.Now(clock, now)/TCP.Now(now)/' -e 's/N\.FromHost(E\.Wait(events\.handle, millis, key, flags))/TCP.Wait(millis)/' \
+    -e 's/E\.Create(events\.handle)/TCP.OpenEvents()/' -e 's/E\.Close(events\.handle)/TCP.CloseEvents()/' src/DNS/Internal/Exchange.ob > new
   cp new src/DNS/Internal/Exchange.ob; [ "$(grep -c 'TCP\.Now(now)' new)" = 3 ]; grep -q 'TCP\.Wait(millis)' new
-  if grep -rn 'Time\.Now(\|E\.Wait(' src; then echo "the library asks for the time in another place" >&2; exit 2; fi;;
+  if grep -rn 'Time\.Now(\|E\.Wait(\|E\.Create(\|E\.Close(' src; then echo "the library asks for the time or uses events in another place" >&2; exit 2; fi;;
 scripted)
   # The library reads the files of the current folder and not those in /etc, and a file with the name broken fails at its end.
   for file in src/DNS/Hosts.ob src/DNS/System.ob; do sed 's,"/etc/,",' "$file" > new; cp new "$file"; done

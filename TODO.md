@@ -5,18 +5,20 @@
 - [ ] Net.UDP in @oberon/stdlib cannot wait for a datagram. It has nothing like TCP.Watch, although Host.Events takes
       UDP handles. DNS.Internal.Exchange therefore looks for the answer again and again, with pauses of 1 to 10 ms. Once
       stdlib has UDP.Watch, only Arrange changes.
+- [ ] Net.TCP cannot read from a connection that was reset before TCP.Finish has looked at it: Finish fails, and then the stream can only
+      be closed. So DNS.Dial.Connect still loses what a server said before such an early reset, and asks the next address.
 
 ## Checks not done
 
 - [ ] Try real DNS servers. None has been tried.
+- [ ] No test notices when DNS.Dial never calls TCP.SetNoDelay. The scripted Net.TCP in tests/timed could count the calls.
 - [ ] Windows. It has no /etc/resolv.conf.
 - [ ] Compare lookups with getaddrinfo for a name that /etc/hosts has with one family only.
-- [ ] No test fails when a try over TCP that stalls after connecting lasts until the limit of the call instead of `tryMillis`.
-- [ ] No test fails when TCP gets only the time that UDP left of its try, instead of a whole try of its own.
-- [ ] No test counts open files, so none fails when `DNS.Dial` leaks one for each address.
-- [ ] No test fails when waiting for UDP goes round without a pause and only costs processor time.
-- [ ] A refused connection is tested with scripted connections only. On real sockets: connect to an own listener, close the listener and
-  keep both streams. The port then stays taken, and nobody listens there.
+
+## With the next change of the library
+
+- [ ] Dial.Describe(Ok) says "The connection stands.", which need not be true any more when it is read. "An address of the host took the
+      connection." always is. Dial.Describe(NoConnection) does not name a system that could not try, as its comment does.
 
 ## Later
 

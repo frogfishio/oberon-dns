@@ -48,7 +48,7 @@ export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
 gritpack install oberon
 oberon new demo
 cd demo
-gritpack add @oberon/dns 1.0.0
+gritpack add @oberon/dns 1.0.1
 gritpack add @oberon/stdlib 1.0.0
 ```
 
@@ -173,6 +173,9 @@ PROCEDURE Describe*(status: INTEGER; report: Report): STRING;
 The addresses are tried in turn until one takes the connection. After that nobody else is tried, so what
 you send goes to one server only. You close the stream. After any status but `Ok` it is closed already.
 
+`Ok` says that the server took the connection, not that it is still there. It may have said something and hung up already. Then you read its
+words first, and after them the end or a failure.
+
 | Option | Default | Meaning |
 |---|---|---|
 | millis | 10000 | One deadline for the lookup and all attempts |
@@ -189,8 +192,8 @@ has something that is no server, although they need none.
 | Ok | `report.address` took the connection, and `report.loopback` says whether it is on this machine |
 | NoHost | The lookup failed, and `report.lookup` is its status |
 | NotAllowed | `loopbackOnly` is set, and the host has no such address. Nothing was connected |
-| NoConnection | No address took the connection |
-| TimedOut | The same, and the time is over |
+| NoConnection | No address took the connection, or the system could not try, for example without a free port |
+| TimedOut | No address took the connection, and the time is over |
 | InvalidRange | The port or `millis` is not allowed |
 
 `report.found` counts the addresses, and `report.skipped` those that `loopbackOnly` left out. `0.0.0.0` and
@@ -311,10 +314,12 @@ On macOS arm64 and Linux x86-64 with Oberon 1.2.0 and 1.3.1. **It was not tried 
   not at all;
 - the most work that one answer can ask for: thousands of names that each climb a ladder of pointers, with 16 aliases stored backwards. Judging it must
   take few steps for each byte of the message. The steps are counted, in a copy of the library, so that this holds on any computer;
-- listeners on loopback for `DNS.Dial`. 127.0.0.2 stood for an address that hangs: macOS does not answer there, and on Linux a listener with a full queue holds it;
-- scripted connections and a clock that the test moves, for the time limits: the call, each try up to the connection, the grace,
-  and the share of each address in `DNS.Dial`. These times are exact, whatever the computer does meanwhile. A TCP stream that
-  stalls after connecting is measured only coarsely, on real sockets: the call ends, but the test does not say how soon;
+- listeners on loopback for `DNS.Dial`, and a port there that refuses. 127.0.0.2 stood for an address that hangs: macOS does not answer there, and on Linux a listener with a full queue holds it;
+- scripted connections and a clock that the test moves, for the time limits: the call, each try over UDP and over TCP, the grace,
+  and the share of each address in `DNS.Dial`. These times are exact, whatever the computer does meanwhile. The test also counts
+  that no socket and no events stay open, and how often a call looks for a datagram. One of the scripted servers says a line and resets the
+  connection at once: the line is heard, and the next address is not asked. A TCP stream that drips is measured only
+  coarsely, on real sockets: the call ends, but the test does not say how soon;
 - a scripted `Net.UDP` for answers from other addresses, which loopback cannot produce;
 - made-up hosts files, among them one of 20 MB, lines of 1 MB, every place of a line at the edge of a piece, and files
   that cannot be read. The real `/etc/hosts` was not used.

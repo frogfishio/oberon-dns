@@ -12,7 +12,8 @@ CONST
   NoHost* = 2;
   (** loopbackOnly is set, and none of the addresses is on this machine. Nothing was connected. *)
   NotAllowed* = 3;
-  (** No address took the connection. *)
+  (** No address took the connection, or the system could not try: it has no free port, for example, or allows no
+      more open files. *)
   NoConnection* = 4;
   (** No address took the connection, and there was no time for more. A lookup that takes too long gives NoHost
       instead. *)
@@ -70,8 +71,10 @@ BEGIN
     code := TCP.Connect(stream, remote); ok := (code = IO.Ok) OR (code = IO.WouldBlock);
     IF ok THEN
       IF code = IO.WouldBlock THEN code := X.Finish(events, stream, millis) END;
-      ok := (code = IO.Ok) & (TCP.SetNoDelay(stream, TRUE) = IO.Ok);
-      IF ~ok THEN ignored := TCP.Close(stream) END
+      ok := code = IO.Ok;
+      (* Only a matter of speed, so a refusal does not count. macOS refuses it once the other side has reset the
+         connection, and what that side has said before can still be read. *)
+      IF ok THEN ignored := TCP.SetNoDelay(stream, TRUE) ELSE ignored := TCP.Close(stream) END
     END;
     X.Close(events)
   END
@@ -83,7 +86,8 @@ END Attempt;
    is tried only when connecting fails: once this gives Ok, nobody else is tried, so whatever you send goes to
    one server only. Numeric addresses and localhost need no name server. Still, options.lookup must be valid for all of them
    but a plain address such as 127.0.0.1.
-   After Ok the stream does not wait to fill packets, and you must close it. After any other status it is
+   After Ok the stream does not wait to fill packets, and you must close it. The server may have said something and
+   hung up already: then you read its words first, and after them the end or a failure. After any other status it is
    closed. *)
 PROCEDURE Connect*(VAR stream: TCP.Stream; host: STRING; port: INTEGER; options: Options; VAR report: Report): INTEGER;
 VAR due: X.Moment; settings: DNS.Settings; found: DNS.Addresses; fresh: Report; remote: IP.Endpoint;
