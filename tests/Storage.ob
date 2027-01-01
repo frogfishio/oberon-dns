@@ -1,0 +1,104 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := DNS, IP := Net.IP;
+PROCEDURE Word(VAR wire: ARRAY OF BYTE; VAR n: INTEGER; value: INTEGER);
+BEGIN wire[n] := value DIV 256; wire[n+1] := value MOD 256; INC(n, 2) END Word;
+PROCEDURE Header(VAR wire: ARRAY OF BYTE; VAR n: INTEGER; owner, kind, ttl, length: INTEGER);
+BEGIN
+  Word(wire, n, 49152 + owner); Word(wire, n, kind); Word(wire, n, 1);
+  Word(wire, n, 0); Word(wire, n, ttl); Word(wire, n, length)
+END Header;
+PROCEDURE Name(VAR wire: ARRAY OF BYTE; VAR n: INTEGER; letter: INTEGER);
+BEGIN
+  wire[n] := 1; wire[n+1] := letter; wire[n+2] := 4;
+  wire[n+3] := 116; wire[n+4] := 101; wire[n+5] := 115; wire[n+6] := 116;
+  wire[n+7] := 0; INC(n, 8)
+END Name;
+
+(* Seventy A records with owner pointers chained back to the question. *)
+PROCEDURE Many;
+VAR q: D.Query; legacy: D.Answer; records: ARRAY 70 OF D.Record; shortRecords: ARRAY 69 OF D.Record;
+    addresses: ARRAY 70 OF IP.Address; shortAddresses: ARRAY 69 OF IP.Address;
+    ttls: ARRAY 70 OF INTEGER; shortTtls: ARRAY 69 OF INTEGER;
+    data: IP.Octets; marker: IP.Address; wire: ARRAY 2048 OF BYTE;
+    n, i, owner, previous, last, count, rc: INTEGER;
+BEGIN
+  ASSERT(D.Build(q, "a.test", D.A, 4660, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 70; previous := 12;
+  FOR i := 0 TO 69 DO
+    owner := n; Header(wire, n, previous, 1, 30+i, 4); previous := owner;
+    wire[n] := 192; wire[n+1] := 0; wire[n+2] := 2; wire[n+3] := i; INC(n, 4)
+  END;
+  last := previous; count := 777; ASSERT(IP.Parse("203.0.113.7", marker));
+  FOR i := 0 TO 69 DO addresses[i] := marker; ttls[i] := 777 END;
+  ASSERT(D.Parse(q, wire, n, legacy) = D.TooLarge);
+  rc := D.ParseWith(q, wire, n, shortRecords, addresses, ttls, count);
+  ASSERT((rc = D.TooLarge) & (count = 777));
+  FOR i := 0 TO 69 DO ASSERT(IP.Equal(addresses[i], marker) & (ttls[i] = 777)) END;
+  FOR i := 0 TO 68 DO shortAddresses[i] := marker; shortTtls[i] := 777 END;
+  rc := D.ParseWith(q, wire, n, records, shortAddresses, ttls, count);
+  ASSERT((rc = D.TooLarge) & (count = 777));
+  FOR i := 0 TO 68 DO ASSERT(IP.Equal(shortAddresses[i], marker) & (ttls[i] = 777)) END; ASSERT(ttls[69] = 777);
+  rc := D.ParseWith(q, wire, n, records, addresses, shortTtls, count);
+  ASSERT((rc = D.TooLarge) & (count = 777));
+  FOR i := 0 TO 68 DO ASSERT(IP.Equal(addresses[i], marker) & (shortTtls[i] = 777)) END;
+  ASSERT((D.ParseWith(q, wire, n, records, addresses, ttls, count) = D.Ok) & (count = 70));
+  FOR i := 0 TO 69 DO
+    IP.ToOctets(addresses[i], data);
+    ASSERT((IP.Family(addresses[i]) = IP.IPv4) & (data[0] = 192) & (data[1] = 0) &
+           (data[2] = 2) & (data[3] = i) & (ttls[i] = 30+i))
+  END;
+  (* Self-pointer is malformed; previously committed answers stay intact. *)
+  wire[last] := 192 + last DIV 256; wire[last+1] := last MOD 256;
+  ASSERT(D.ParseWith(q, wire, n, records, addresses, ttls, count) = D.Malformed);
+  ASSERT(count = 70);
+  FOR i := 0 TO 69 DO IP.ToOctets(addresses[i], data); ASSERT((data[3] = i) & (ttls[i] = 30+i)) END
+END Many;
+
+(* Twelve aliases, then one address; changing the last target creates a cycle. *)
+PROCEDURE AliasChain;
+VAR q: D.Query; legacy: D.Answer; records: ARRAY 13 OF D.Record;
+    addresses: ARRAY 1 OF IP.Address; ttls: ARRAY 1 OF INTEGER; marker: IP.Address;
+    wire: ARRAY 512 OF BYTE; n, i, owner, target, count, lastTarget: INTEGER;
+BEGIN
+  ASSERT(D.Build(q, "a.test", D.A, 4660, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 13; owner := 12;
+  FOR i := 0 TO 11 DO
+    Header(wire, n, owner, 5, 100-i, 8); target := n; Name(wire, n, 98+i);
+    owner := target; lastTarget := target
+  END;
+  Header(wire, n, owner, 1, 200, 4);
+  wire[n] := 192; wire[n+1] := 0; wire[n+2] := 2; wire[n+3] := 42; INC(n, 4);
+  ASSERT((D.Parse(q, wire, n, legacy) = D.Ok) & (D.Count(legacy) = 1));
+  ASSERT((D.ParseWith(q, wire, n, records, addresses, ttls, count) = D.Ok) & (count = 1));
+  ASSERT(IP.Parse("192.0.2.42", marker)); ASSERT(IP.Equal(addresses[0], marker)); ASSERT(ttls[0] = 89);
+  wire[lastTarget+1] := 97;
+  ASSERT(D.ParseWith(q, wire, n, records, addresses, ttls, count) = D.Malformed);
+  ASSERT((count = 1) & IP.Equal(addresses[0], marker) & (ttls[0] = 89))
+END AliasChain;
+
+(* Twelve backwards compression pointers are valid in both APIs. *)
+PROCEDURE DeepPointers;
+VAR q: D.Query; legacy: D.Answer; records: ARRAY 13 OF D.Record;
+    addresses: ARRAY 1 OF IP.Address; ttls: ARRAY 1 OF INTEGER; marker, legacyAddr: IP.Address;
+    wire: ARRAY 512 OF BYTE; n, i, previous, owner, count: INTEGER;
+BEGIN
+  ASSERT(D.Build(q, "a.test", D.A, 4660, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 13; previous := 12;
+  FOR i := 0 TO 11 DO
+    owner := n; Header(wire, n, previous, 16, 1, 0); previous := owner
+  END;
+  Header(wire, n, previous, 1, 44, 4);
+  wire[n] := 192; wire[n+1] := 0; wire[n+2] := 2; wire[n+3] := 55; INC(n, 4);
+  ASSERT((D.Parse(q, wire, n, legacy) = D.Ok) & (D.Count(legacy) = 1) & (n > 100));
+  ASSERT(D.Address(legacy, 0, legacyAddr)); ASSERT(IP.Parse("192.0.2.55", marker));
+  ASSERT(IP.Equal(legacyAddr, marker));
+  ASSERT((D.ParseWith(q, wire, n, records, addresses, ttls, count) = D.Ok) & (count = 1));
+  ASSERT(IP.Equal(addresses[0], marker) & (ttls[0] = 44))
+END DeepPointers;
+
+PROCEDURE main(): INTEGER;
+BEGIN DeepPointers; Many; AliasChain
+RETURN 0 END main;
+END Main.

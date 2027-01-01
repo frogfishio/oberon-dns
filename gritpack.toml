@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/dns"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Bounded DNS A and AAAA wire queries and responses."
+keywords = ["oberon", "oberon-07z", "dns"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "=1.0.0"

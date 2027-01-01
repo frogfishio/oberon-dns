@@ -1,0 +1,199 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "QUERY",
+      "statement": "Builds a bounded DNS question with the supplied ID.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "id"
+      ]
+    },
+    {
+      "id": "ANSWER",
+      "statement": "Accepts matching A and AAAA answers, follows bounded CNAME chains with minimum TTL, and preserves previous answers on failure.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "ttl",
+        "response-flag",
+        "chain-ttl",
+        "question",
+        "reserved-bit"
+      ]
+    },
+    {
+      "id": "CALLER-STORAGE",
+      "statement": "Parse valid DNS answers with caller-sized record and answer storage, preserving prior published output on refusal and handling chains beyond the legacy caps.",
+      "clients": [
+        "storage"
+      ],
+      "faults": [
+        "storage-capacity",
+        "chain-bound",
+        "pointer-bound"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "native-heap"
+      ]
+    },
+    {
+      "id": "storage",
+      "package": "tests",
+      "main": "tests/Storage.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "native-heap"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "id",
+      "file": "src/DNS.ob",
+      "client": "self",
+      "old": "buf[0] := id DIV 256",
+      "new": "buf[0] := 0",
+      "caught": {
+        "at": "(wire[0] = 18)"
+      }
+    },
+    {
+      "id": "ttl",
+      "file": "src/DNS.ob",
+      "client": "self",
+      "old": "ttls[k] := records[j].ttl",
+      "new": "ttls[k] := 0",
+      "caught": {
+        "at": "(ttl = 30)"
+      }
+    },
+    {
+      "id": "response-flag",
+      "file": "src/DNS.ob",
+      "client": "self",
+      "old": "flags DIV 32768 = 0",
+      "new": "flags DIV 32768 = 1",
+      "caught": {
+        "at": "ASSERT((D.Parse(q, wire, n, answer) = D.Ok) & (D.Count(answer) = 1))"
+      }
+    },
+    {
+      "id": "chain-ttl",
+      "file": "src/DNS.ob",
+      "client": "self",
+      "old": "IF hasAlias & (limit < ttls[k]) THEN ttls[k] := limit END;",
+      "new": "IF FALSE THEN ttls[k] := limit END;",
+      "caught": {
+        "at": "ASSERT(D.TTL(a, 0, ttl) & (ttl = 20) & (D.Count(a) = 1))"
+      }
+    },
+    {
+      "id": "question",
+      "file": "src/DNS.ob",
+      "client": "self",
+      "old": "~Same(question, q.name) OR (U16(wire, p) # q.kind) OR (U16(wire, p + 2) # 1)",
+      "new": "(U16(wire, p) # q.kind) OR (U16(wire, p + 2) # 1)",
+      "caught": {
+        "at": "ASSERT((D.Parse(q, wire, n, answer) = D.Mismatch) & (D.Count(answer) = 1))"
+      }
+    },
+    {
+      "id": "reserved-bit",
+      "file": "src/DNS.ob",
+      "client": "self",
+      "old": "(U16(wire, 4) # 1) OR ((flags DIV 64) MOD 2 # 0)",
+      "new": "(U16(wire, 4) # 1)",
+      "caught": {
+        "at": "ASSERT((D.Parse(q, wire, n, a) = D.Malformed) & (D.Count(a) = 0))"
+      }
+    },
+    {
+      "id": "storage-capacity",
+      "file": "src/DNS.ob",
+      "client": "storage",
+      "old": "ELSIF nrec = LEN(records) THEN rc := TooLarge",
+      "new": "ELSIF nrec >= LEN(records) - 1 THEN rc := TooLarge",
+      "caught": {
+        "at": "ASSERT((D.ParseWith(q, wire, n, records, addresses, ttls, count) = D.Ok) & (count = 70));"
+      }
+    },
+    {
+      "id": "chain-bound",
+      "file": "src/DNS.ob",
+      "client": "storage",
+      "old": "INC(hops); IF hops > aliasLimit THEN rc := Malformed",
+      "new": "INC(hops); IF hops > 8 THEN rc := Malformed",
+      "caught": {
+        "at": "ASSERT((D.Parse(q, wire, n, legacy) = D.Ok) & (D.Count(legacy) = 1));"
+      }
+    },
+    {
+      "id": "pointer-bound",
+      "file": "src/DNS.ob",
+      "client": "storage",
+      "old": "(hops > maxHops)",
+      "new": "(hops > 8)",
+      "caught": {
+        "at": "ASSERT((D.Parse(q, wire, n, legacy) = D.Ok) & (D.Count(legacy) = 1) & (n > 100));"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [],
+  "unnoticed": [],
+  "performance": [
+    {
+      "id": "build",
+      "statement": "Builds bounded queries in fixed storage.",
+      "package": "benchmarks",
+      "unit": "thousand queries",
+      "small": 100,
+      "large": 400,
+      "at_least": 100,
+      "memory_kb": 4000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "build",
+      "ask": "Build an A question for example.org with ID 4660 and print its first two bytes as decimal separated by a space.",
+      "input": "",
+      "expect": "18 52"
+    },
+    {
+      "id": "refuse",
+      "ask": "Try to build a question for a..b and print invalid if it is refused.",
+      "input": "",
+      "expect": "invalid"
+    },
+    {
+      "id": "type",
+      "ask": "Build an AAAA question for example.org and print ready on success.",
+      "input": "",
+      "expect": "ready"
+    },
+    {
+      "id": "owned-answer",
+      "ask": "Use the caller-owned DNS parser with record scratch and answer storage to parse a matching A response containing 192.0.2.1, and print the address and TTL.",
+      "input": "12 34 81 80 00 01 00 01 00 00 00 00 01 61 04 74 65 73 74 00 00 01 00 01 c0 0c 00 01 00 01 00 00 00 1e 00 04 c0 00 02 01",
+      "expect": "192.0.2.1 30"
+    }
+  ]
+}

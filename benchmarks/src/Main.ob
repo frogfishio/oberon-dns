@@ -1,0 +1,11 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := DNS, Process, Text;
+PROCEDURE main(): INTEGER;
+VAR q: D.Query; wire: ARRAY 512 OF BYTE; arg: STRING; n, at, i, used: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0);
+  FOR i := 1 TO n * 1000 DO ASSERT(D.Build(q, "example.org", D.A, 4660, wire, used) = D.Ok) END
+RETURN 0 END main;
+END Main.

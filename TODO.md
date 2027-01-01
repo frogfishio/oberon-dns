@@ -1,6 +1,6 @@
 # DNS · bounded numeric address resolution
 
-Phase 5 · @oberon/dns currently has no source. Start with a pure byte codec using Binary, Bytes and Net.IP. Keep the caller responsible for server selection and timing. Real Net.UDP has passed [Linux loopback checks](../oberon-ecosystem/specifications/NET-UDP.md#native-evidence). Net.TCP is available for truncated replies. Use injected IDs for fixtures. A production resolver needs reviewed entropy for IDs and source-port selection. Random is unsuitable.
+Phase 5 · @oberon/dns has a bounded transport-independent byte codec using Net.IP; qualification is pending. Keep the caller responsible for server selection and timing. Real Net.UDP has passed [Linux loopback checks](../oberon-ecosystem/specifications/NET-UDP.md#native-evidence). Net.TCP is available for truncated replies. Use injected IDs for fixtures. A production resolver needs reviewed entropy for IDs and source-port selection. Random is unsuitable.
 
 ## Proposed first client
 
@@ -24,7 +24,7 @@ PROCEDURE Parse*(q: Query; wire: ARRAY OF BYTE; used: INTEGER; VAR a: Answer): I
 PROCEDURE Address*(a: Answer; index: INTEGER; VAR value: IP.Address): BOOLEAN;
 ```
 
-Query owns its normalized wire name, class, type and 16-bit ID. Answer owns a bounded array of IP addresses and expiry metadata. Neither retains input buffers. Start with eight answers and eight alias hops. Return TooLarge instead of silently dropping answers. Build rejects an invalid name or short buffer without publishing either output. Only Ok replaces an Answer.
+Query owns its normalized wire name, class, type and 16-bit ID. Legacy Answer owns eight addresses; ParseWith uses caller-selected record scratch and separate address and TTL arrays. Neither retains input buffers. Pointer traversal is bounded by the packet and alias traversal by relevant records. Return TooLarge rather than dropping answers. Build rejects invalid names or short buffers without publishing either output; parsing publishes results only on Ok.
 
 ## Delivery and checks
 
@@ -38,3 +38,7 @@ Query owns its normalized wire name, class, type and 16-bit ID. Answer owns a bo
 - [ ] Provide ordered system resolution to bounded IPv4 and IPv6 endpoint arrays. Bypass lookup for literals including bracketed IPv6. Accept the port from the caller. Preserve system order, report missing name separately from expiration and refuse overflow explicitly. Allow a supervised resolver worker initially. Include worker startup in the absolute timeout and reap on cancellation. Test first endpoint refusal and second endpoint success.
 
 See the [dependency gates](../oberon-ecosystem/specifications/RESIDIUUM.md).
+
+## Oberon Patterns review
+
+The codec follows the handbook’s live-prefix and preflight-and-commit patterns: it validates the supplied packet span and stages record metadata before publishing addresses, TTLs and count. The `Storage` client checks short caller arrays and malformed compression after a successful parse without changing committed output. No input is retained, and no new handbook entry is proposed.

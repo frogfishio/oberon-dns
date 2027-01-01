@@ -1,0 +1,239 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Bounded, transport-independent DNS A and AAAA codec. *)
+MODULE DNS;
+IMPORT IP := Net.IP;
+CONST
+  Ok* = 0; InvalidInput* = 1; TooLarge* = 2; Malformed* = 3;
+  NameMissing* = 4; NoData* = 5; RetryLater* = 6; RetryTCP* = 7; Mismatch* = 8;
+  A* = 1; AAAA* = 28;
+  NameLimit = 255; (* LIMITS.md#dns-names *)
+  AnswerLimit = 8; RecordLimit = 64; (* LIMITS.md#legacy-storage *)
+  PacketLimit = 65535; (* LIMITS.md#dns-packet *)
+TYPE
+  Name = RECORD len: INTEGER; data: ARRAY NameLimit OF BYTE END;
+  (** The exact question retained for validating a response. *)
+  Query* = RECORD name: Name; kind, id: INTEGER END;
+  (** A bounded address result, independent of the input packet. *)
+  Answer* = RECORD count: INTEGER; addresses: ARRAY AnswerLimit OF IP.Address; ttls: ARRAY AnswerLimit OF INTEGER END;
+  (** One caller-owned parse scratch slot; its contents are private. *)
+  Record* = RECORD owner, target: Name; kind, ttl: INTEGER; data: IP.Octets END;
+
+(* Read a two-byte unsigned network-order field. *)
+PROCEDURE U16(b: ARRAY OF BYTE; p: INTEGER): INTEGER;
+RETURN b[p] * 256 + b[p + 1] END U16;
+(* Fold ASCII uppercase letters when comparing DNS names. *)
+PROCEDURE Lower(c: INTEGER): INTEGER;
+BEGIN IF (c >= 65) & (c <= 90) THEN INC(c, 32) END
+RETURN c END Lower;
+(* Compare canonical expanded DNS wire names. *)
+PROCEDURE Same(a, b: Name): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN ok := a.len = b.len; i := 0;
+  WHILE ok & (i < a.len) DO ok := a.data[i] = b.data[i]; INC(i) END
+RETURN ok END Same;
+
+(* Expand compressed names with packet-derived traversal work and canonical ASCII case. LIMITS.md#dns-names *)
+PROCEDURE ReadName(b: ARRAY OF BYTE; used, maxHops: INTEGER; VAR pos: INTEGER; VAR name: Name): BOOLEAN;
+VAR p, n, c, hops, i, endpos: INTEGER; done, jumped, ok: BOOLEAN;
+BEGIN
+  p := pos; n := 0; hops := 0; done := FALSE; jumped := FALSE; ok := TRUE; endpos := pos;
+  WHILE ok & ~done DO
+    IF (p < 0) OR (p >= used) THEN ok := FALSE
+    ELSE
+      c := b[p]; INC(p);
+      IF c = 0 THEN
+        IF n >= NameLimit THEN ok := FALSE ELSE name.data[n] := 0; INC(n); done := TRUE END;
+        IF ~jumped THEN endpos := p END
+      ELSIF c >= 192 THEN
+        IF p >= used THEN ok := FALSE
+        ELSE
+          i := (c - 192) * 256 + b[p]; INC(p);
+          IF ~jumped THEN endpos := p; jumped := TRUE END;
+          INC(hops); IF (i < 12) OR (i >= p - 2) OR (hops > maxHops) THEN ok := FALSE ELSE p := i END
+        END
+      ELSIF (c > 63) OR (p + c > used) OR (n + c + 1 >= NameLimit) THEN ok := FALSE
+      ELSE
+        name.data[n] := c; INC(n);
+        FOR i := 0 TO c - 1 DO name.data[n] := Lower(b[p + i]); INC(n) END;
+        INC(p, c)
+      END
+    END
+  END;
+  IF ok THEN name.len := n; pos := endpos END
+RETURN ok END ReadName;
+
+(** Build a single IN question. On failure q, wire and used stay unchanged. LIMITS.md#dns-names *)
+PROCEDURE Build*(VAR q: Query; name: STRING; kind, id: INTEGER; VAR wire: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR temp: Query; buf: ARRAY 271 OF BYTE; i, n, start, count, c, rc: INTEGER;
+BEGIN
+  rc := InvalidInput; n := 12; i := 0;
+  IF ((kind = A) OR (kind = AAAA)) & (id >= 0) & (id <= 65535) & (LEN(name) > 0) & (LEN(name) <= 253) THEN
+    rc := Ok;
+    WHILE (i < LEN(name)) & (rc = Ok) DO
+      start := i; WHILE (i < LEN(name)) & (name[i] # ".") DO INC(i) END;
+      count := i - start;
+      IF (count = 0) OR (count > 63) OR (n + count + 1 >= 267) THEN rc := InvalidInput
+      ELSE
+        buf[n] := count; INC(n);
+        WHILE start < i DO
+          c := ORD(name[start]);
+          IF (c <= 32) OR (c >= 127) THEN rc := InvalidInput ELSE buf[n] := Lower(c); INC(n) END;
+          INC(start)
+        END
+      END;
+      IF i < LEN(name) THEN INC(i); IF i = LEN(name) THEN rc := InvalidInput END END
+    END;
+    IF rc = Ok THEN
+      buf[n] := 0; INC(n); temp.name.len := n - 12;
+      FOR i := 0 TO temp.name.len - 1 DO temp.name.data[i] := buf[12 + i] END;
+      temp.kind := kind; temp.id := id;
+      buf[n] := 0; buf[n + 1] := kind; buf[n + 2] := 0; buf[n + 3] := 1; INC(n, 4);
+      IF LEN(wire) < n THEN rc := TooLarge
+      ELSE
+        FOR i := 0 TO 11 DO buf[i] := 0 END;
+        buf[0] := id DIV 256; buf[1] := id MOD 256; buf[2] := 1; buf[5] := 1;
+        FOR i := 0 TO n - 1 DO wire[i] := buf[i] END; used := n; q := temp
+      END
+    END
+  END
+RETURN rc END Build;
+
+(* Shared parser; scratch may change on failure, output is committed only after
+   the complete response and all destination capacities have been validated.
+   LIMITS.md#dns-packet *)
+PROCEDURE ParseCore(q: Query; wire: ARRAY OF BYTE; used: INTEGER; VAR records: ARRAY OF Record;
+                    VAR addresses: ARRAY OF IP.Address; VAR ttls: ARRAY OF INTEGER;
+                    VAR count: INTEGER; legacy: BOOLEAN): INTEGER;
+VAR question, owner, target, current: Name;
+    rc, flags, an, total, p, i, j, k, typ, cls, size, rd, ttl, nrec, hops, found, family, limit, pointerLimit, aliasLimit, resultCount: INTEGER;
+    ok, advanced, hasAlias: BOOLEAN; address: IP.Address;
+BEGIN
+  rc := Malformed; nrec := 0; resultCount := 0;
+  (* At most one new pointer location per packet byte; a longer chain repeats. *)
+  pointerLimit := used;
+  IF (used >= 12) & (used <= LEN(wire)) & (used <= PacketLimit) THEN
+    flags := U16(wire, 2); an := U16(wire, 6); total := an + U16(wire, 8) + U16(wire, 10);
+    IF (U16(wire, 0) # q.id) OR (flags DIV 32768 = 0) OR ((flags DIV 2048) MOD 16 # 0) THEN rc := Mismatch
+    ELSIF (U16(wire, 4) # 1) OR ((flags DIV 64) MOD 2 # 0) THEN rc := Malformed
+    ELSE
+      p := 12; ok := ReadName(wire, used, pointerLimit, p, question);
+      IF ok & (p + 4 <= used) THEN
+        IF ~Same(question, q.name) OR (U16(wire, p) # q.kind) OR (U16(wire, p + 2) # 1) THEN rc := Mismatch
+        ELSE
+          INC(p, 4); rc := Ok; i := 0;
+          IF flags MOD 1024 DIV 512 = 1 THEN rc := RetryTCP
+          ELSIF legacy & (total > RecordLimit) THEN rc := TooLarge END;
+          WHILE (i < total) & (rc = Ok) DO
+            ok := ReadName(wire, used, pointerLimit, p, owner);
+            IF ~ok OR (p + 10 > used) THEN rc := Malformed
+            ELSE
+              typ := U16(wire, p); cls := U16(wire, p + 2);
+              ttl := wire[p + 4] * 16777216 + wire[p + 5] * 65536 + wire[p + 6] * 256 + wire[p + 7];
+              IF wire[p + 4] >= 128 THEN ttl := 0 END;
+              size := U16(wire, p + 8); INC(p, 10); rd := p;
+              IF size > used - p THEN rc := Malformed
+              ELSE
+                IF (i < an) & (cls = 1) & ((typ = A) OR (typ = AAAA) OR (typ = 5)) THEN
+                  IF typ = 5 THEN
+                    k := p; ok := ReadName(wire, used, pointerLimit, k, target); ok := ok & (k = p + size)
+                  ELSE
+                    ok := ((typ = A) & (size = 4)) OR ((typ = AAAA) & (size = 16))
+                  END;
+                  IF ~ok THEN rc := Malformed
+                  ELSIF nrec = LEN(records) THEN rc := TooLarge
+                  ELSE
+                    records[nrec].owner := owner; records[nrec].kind := typ; records[nrec].ttl := ttl;
+                    IF typ = 5 THEN records[nrec].target := target
+                    ELSE FOR j := 0 TO size - 1 DO records[nrec].data[j] := wire[rd + j] END END;
+                    INC(nrec)
+                  END
+                END;
+                INC(p, size)
+              END
+            END;
+            INC(i)
+          END;
+          IF (rc = Ok) & (p # used) THEN rc := Malformed END;
+          IF rc = Ok THEN
+            IF flags MOD 16 = 3 THEN rc := NameMissing
+            ELSIF flags MOD 16 # 0 THEN rc := RetryLater END
+          END;
+          IF rc = Ok THEN
+            current := q.name; hops := 0; limit := 0; advanced := TRUE; hasAlias := FALSE;
+            (* Following more CNAME edges than retained records must repeat one. *)
+            aliasLimit := nrec;
+            WHILE advanced & (rc = Ok) DO
+              advanced := FALSE; found := -1;
+              FOR j := 0 TO nrec - 1 DO
+                IF (records[j].kind = 5) & Same(records[j].owner, current) THEN
+                  IF found # -1 THEN rc := Malformed ELSE found := j END
+                END
+              END;
+              IF found >= 0 THEN
+                INC(hops); IF hops > aliasLimit THEN rc := Malformed
+                ELSE
+                  IF ~hasAlias OR (records[found].ttl < limit) THEN limit := records[found].ttl END;
+                  hasAlias := TRUE;
+                  current := records[found].target; advanced := TRUE
+                END
+              END
+            END;
+            IF rc = Ok THEN
+              FOR j := 0 TO nrec - 1 DO
+                IF (records[j].kind = q.kind) & Same(records[j].owner, current) THEN INC(resultCount) END
+              END;
+              IF resultCount = 0 THEN rc := NoData
+              ELSIF (resultCount > LEN(addresses)) OR (resultCount > LEN(ttls)) THEN rc := TooLarge
+              ELSE
+                family := IP.IPv4; IF q.kind = AAAA THEN family := IP.IPv6 END;
+                k := 0;
+                FOR j := 0 TO nrec - 1 DO
+                  IF (records[j].kind = q.kind) & Same(records[j].owner, current) THEN
+                    ok := IP.FromOctets(family, records[j].data, address);
+                    addresses[k] := address; ttls[k] := records[j].ttl;
+                    IF hasAlias & (limit < ttls[k]) THEN ttls[k] := limit END;
+                    INC(k)
+                  END
+                END;
+                count := resultCount
+              END
+            END
+          END
+        END
+      END
+    END
+  END;
+RETURN rc END ParseCore;
+
+
+(** Parse with caller-owned record and result storage. All arrays must be
+    disjoint and wire must stay unchanged during the call. Records are scratch;
+    on any failure addresses, ttls and count remain unchanged. *)
+PROCEDURE ParseWith*(q: Query; wire: ARRAY OF BYTE; used: INTEGER; VAR records: ARRAY OF Record;
+                     VAR addresses: ARRAY OF IP.Address; VAR ttls: ARRAY OF INTEGER;
+                     VAR count: INTEGER): INTEGER;
+RETURN ParseCore(q, wire, used, records, addresses, ttls, count, FALSE) END ParseWith;
+
+(** Parse using legacy record and answer budgets. Only Ok replaces a. LIMITS.md#legacy-storage *)
+PROCEDURE Parse*(q: Query; wire: ARRAY OF BYTE; used: INTEGER; VAR a: Answer): INTEGER;
+VAR records: ARRAY RecordLimit OF Record; result: Answer; rc: INTEGER;
+BEGIN
+  rc := ParseCore(q, wire, used, records, result.addresses, result.ttls, result.count, TRUE);
+  IF rc = Ok THEN a := result END
+RETURN rc END Parse;
+
+(** Read an address and TTL; FALSE preserves both outputs. *)
+PROCEDURE Address*(a: Answer; index: INTEGER; VAR value: IP.Address): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := (index >= 0) & (index < a.count); IF ok THEN value := a.addresses[index] END
+RETURN ok END Address;
+(** Read the TTL in seconds; FALSE preserves the output. *)
+PROCEDURE TTL*(a: Answer; index: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := (index >= 0) & (index < a.count); IF ok THEN value := a.ttls[index] END
+RETURN ok END TTL;
+(** Number of addresses in a successful answer. *)
+PROCEDURE Count*(a: Answer): INTEGER;
+RETURN a.count END Count;
+END DNS.

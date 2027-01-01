@@ -1,0 +1,21 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := DNS, IP := Net.IP, IO, C := IO.Console;
+PROCEDURE main(): INTEGER;
+VAR q: D.Query; wire: ARRAY 512 OF BYTE; records: ARRAY 1 OF D.Record;
+    addresses: ARRAY 1 OF IP.Address; ttls: ARRAY 1 OF INTEGER;
+    used, p, count: INTEGER;
+BEGIN
+  ASSERT(D.Build(q, "example.org", D.A, 4660, wire, used) = D.Ok);
+  (* A local response fixture; transport and peer validation belong to the caller. *)
+  wire[2] := 129; wire[3] := 128; wire[7] := 1; p := used;
+  wire[p] := 192; wire[p + 1] := 12; wire[p + 2] := 0; wire[p + 3] := 1;
+  wire[p + 4] := 0; wire[p + 5] := 1; wire[p + 6] := 0; wire[p + 7] := 0;
+  wire[p + 8] := 0; wire[p + 9] := 30; wire[p + 10] := 0; wire[p + 11] := 4;
+  wire[p + 12] := 192; wire[p + 13] := 0; wire[p + 14] := 2; wire[p + 15] := 1; INC(used, 16);
+  ASSERT(D.ParseWith(q, wire, used, records, addresses, ttls, count) = D.Ok);
+  ASSERT((count = 1) & (ttls[0] = 30));
+  ASSERT(C.PrintLine(IP.Format(addresses[0])) = IO.Ok)
+RETURN 0 END main;
+END Main.

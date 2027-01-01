@@ -1,0 +1,123 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := DNS, IP := Net.IP;
+PROCEDURE Word(VAR wire: ARRAY OF BYTE; VAR n: INTEGER; x: INTEGER);
+BEGIN wire[n] := x DIV 256; wire[n+1] := x MOD 256; INC(n, 2) END Word;
+PROCEDURE Header(VAR wire: ARRAY OF BYTE; VAR n: INTEGER; owner, kind, ttl, size: INTEGER);
+BEGIN
+  Word(wire, n, 49152 + owner); Word(wire, n, kind); Word(wire, n, 1);
+  Word(wire, n, 0); Word(wire, n, ttl); Word(wire, n, size)
+END Header;
+PROCEDURE Target(VAR wire: ARRAY OF BYTE; VAR n: INTEGER; first: INTEGER);
+BEGIN
+  wire[n] := 1; wire[n+1] := first; wire[n+2] := 4;
+  wire[n+3] := 116; wire[n+4] := 101; wire[n+5] := 115; wire[n+6] := 116;
+  wire[n+7] := 0; INC(n, 8)
+END Target;
+
+PROCEDURE Chains;
+VAR q: D.Query; a: D.Answer; wire: ARRAY 512 OF BYTE; addr, expected: IP.Address;
+    n, bpos, cpos, first, ttl, i: INTEGER;
+BEGIN
+  ASSERT(D.Build(q, "a.test", D.A, 1234, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 3;
+  Header(wire, n, 12, 5, 50, 8); bpos := n; Target(wire, n, 98);
+  Header(wire, n, bpos, 5, 20, 8); cpos := n; Target(wire, n, 99);
+  Header(wire, n, cpos, 1, 40, 4); first := n;
+  wire[n] := 192; wire[n+1] := 0; wire[n+2] := 2; wire[n+3] := 42; INC(n, 4);
+  ASSERT(D.Parse(q, wire, n, a) = D.Ok); ASSERT(D.Count(a) = 1);
+  ASSERT(D.Address(a, 0, addr)); ASSERT(IP.Parse("192.0.2.42", expected)); ASSERT(IP.Equal(addr, expected));
+  ASSERT(D.TTL(a, 0, ttl) & (ttl = 20) & (D.Count(a) = 1));
+  wire[cpos + 1] := 97;
+  ASSERT(D.Parse(q, wire, n, a) = D.Malformed);
+  ASSERT(D.Address(a, 0, addr) & IP.Equal(addr, expected));
+  ASSERT(D.TTL(a, 0, ttl) & (ttl = 20));
+  wire[cpos + 1] := 99;
+  wire[first - 11] := bpos;
+  ASSERT(D.Parse(q, wire, n, a) = D.NoData);
+  wire[first - 11] := cpos;
+  (* A valid address of a different type is not an answer to an A query. *)
+  wire[first - 9] := 28; wire[first - 1] := 16;
+  FOR i := 0 TO 11 DO wire[n+i] := 0 END; INC(n, 12);
+  ASSERT(D.Parse(q, wire, n, a) = D.NoData);
+  ASSERT(D.Address(a, 0, addr) & IP.Equal(addr, expected));
+  ttl := 111; ASSERT(~D.TTL(a, -1, ttl) & (ttl = 111));
+  ASSERT(~D.Address(a, 1, addr) & IP.Equal(addr, expected))
+END Chains;
+
+PROCEDURE Boundaries;
+VAR q: D.Query; a: D.Answer; wire: ARRAY 512 OF BYTE; small: ARRAY 1 OF BYTE;
+    n, pos, i, j, saved: INTEGER;
+BEGIN
+  n := 77; small[0] := 23;
+  ASSERT(D.Build(q, "example.org", D.A, 7, small, n) = D.TooLarge);
+  ASSERT((n = 77) & (small[0] = 23));
+  ASSERT(D.Build(q, "a.test", D.A, 7, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 9;
+  FOR i := 1 TO 9 DO
+    Header(wire, n, 12, 1, 1, 4);
+    FOR j := 1 TO 4 DO wire[n] := i; INC(n) END
+  END;
+  ASSERT(D.Parse(q, wire, n, a) = D.TooLarge);
+  FOR i := 0 TO 11 DO ASSERT(D.Parse(q, wire, i, a) = D.Malformed) END;
+  saved := n; wire[7] := 1; n := 24;
+  ASSERT(D.Parse(q, wire, n, a) = D.Malformed);
+  n := saved; wire[7] := 0; wire[13] := 98; wire[2] := 131;
+  ASSERT(D.Parse(q, wire, n, a) = D.Mismatch);
+  wire[13] := 97; ASSERT(D.Parse(q, wire, n, a) = D.RetryTCP);
+  wire[2] := 129; wire[3] := 128; n := 24;
+  ASSERT((D.Parse(q, wire, n, a) = D.NoData) & (D.Count(a) = 0));
+  wire[3] := 192;
+  ASSERT((D.Parse(q, wire, n, a) = D.Malformed) & (D.Count(a) = 0))
+END Boundaries;
+
+PROCEDURE main(): INTEGER;
+VAR q: D.Query; answer: D.Answer; wire: ARRAY 512 OF BYTE; n, p, ttl, i: INTEGER;
+  addr, expected: IP.Address;
+BEGIN
+  n := 0; ASSERT(D.Build(q, "example.org", D.A, 4660, wire, n) = D.Ok);
+  ASSERT((wire[0] = 18) & (wire[1] = 52) & (wire[5] = 1));
+  wire[2] := 129; wire[3] := 128; wire[7] := 1; p := n;
+  wire[p] := 192; wire[p + 1] := 12; wire[p + 2] := 0; wire[p + 3] := 1;
+  wire[p + 4] := 0; wire[p + 5] := 1; wire[p + 6] := 0; wire[p + 7] := 0;
+  wire[p + 8] := 0; wire[p + 9] := 30; wire[p + 10] := 0; wire[p + 11] := 4;
+  wire[p + 12] := 192; wire[p + 13] := 0; wire[p + 14] := 2; wire[p + 15] := 1; INC(n, 16);
+  ASSERT((D.Parse(q, wire, n, answer) = D.Ok) & (D.Count(answer) = 1));
+  ASSERT(D.Count(answer) = 1); ASSERT(D.Address(answer, 0, addr));
+  ASSERT(IP.Parse("192.0.2.1", expected)); ASSERT(IP.Equal(addr, expected));
+  ASSERT(D.TTL(answer, 0, ttl) & (ttl = 30));
+  wire[p + 6] := 128; ASSERT(D.Parse(q, wire, n, answer) = D.Ok);
+  ASSERT(D.TTL(answer, 0, ttl) & (ttl = 0)); wire[p + 6] := 0;
+  wire[p + 1] := p; ASSERT(D.Parse(q, wire, n, answer) = D.Malformed);
+  ASSERT(D.Count(answer) = 1); ASSERT(D.Address(answer, 0, addr)); ASSERT(IP.Equal(addr, expected));
+  wire[p + 1] := 12; wire[3] := 131; ASSERT(D.Parse(q, wire, n, answer) = D.NameMissing);
+  wire[3] := 128; wire[2] := 131;
+  wire[13] := 120;
+  ASSERT((D.Parse(q, wire, n, answer) = D.Mismatch) & (D.Count(answer) = 1));
+  wire[13] := 101;
+  ASSERT(D.Parse(q, wire, n, answer) = D.RetryTCP);
+  wire[2] := 129; wire[7] := 65; ASSERT(D.Parse(q, wire, n, answer) = D.TooLarge);
+  ASSERT(D.Build(q, "a..b", D.A, 1, wire, n) = D.InvalidInput);
+  ASSERT(D.Build(q, "example.org", D.AAAA, 4660, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 1; p := n;
+  wire[p] := 192; wire[p + 1] := 12; wire[p + 2] := 0; wire[p + 3] := 28;
+  wire[p + 4] := 0; wire[p + 5] := 1;
+  FOR i := 6 TO 9 DO wire[p + i] := 0 END;
+  wire[p + 10] := 0; wire[p + 11] := 16;
+  FOR i := 12 TO 27 DO wire[p + i] := 0 END;
+  wire[p + 12] := 32; wire[p + 13] := 1; wire[p + 14] := 13; wire[p + 15] := 184;
+  wire[p + 27] := 1; INC(n, 28);
+  ASSERT(D.Parse(q, wire, n, answer) = D.Ok);
+  ASSERT(D.Address(answer, 0, addr)); ASSERT(IP.Parse("2001:db8::1", expected)); ASSERT(IP.Equal(addr, expected));
+  ASSERT(D.Build(q, "example.org", D.A, 4660, wire, n) = D.Ok);
+  wire[2] := 129; wire[3] := 128; wire[7] := 1; p := n;
+  wire[p] := 192; wire[p + 1] := 12; wire[p + 2] := 0; wire[p + 3] := 5;
+  wire[p + 4] := 0; wire[p + 5] := 1;
+  FOR i := 6 TO 9 DO wire[p + i] := 0 END;
+  wire[p + 10] := 0; wire[p + 11] := 2; wire[p + 12] := 192; wire[p + 13] := 12; INC(n, 14);
+  ASSERT(D.Parse(q, wire, n, answer) = D.Malformed);
+  ASSERT(D.Address(answer, 0, addr)); ASSERT(IP.Equal(addr, expected));
+  Chains; Boundaries
+RETURN 0 END main;
+END Main.
